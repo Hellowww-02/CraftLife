@@ -32,6 +32,8 @@ npm-debug.log*
 .env
 .env.*
 !.env.example
+/public_cloud.json
+.release-public-cloud/
 supabase/.temp/
 
 # IDE
