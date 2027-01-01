@@ -90,7 +90,8 @@ export const life = {
   deleteReminder: (id: string) => apiPost<any>(`/api/reminders/${id}/delete`, {}),
   // Parity MainWindow._check_reminders: polling due → bunyikan loop → POST trigger
   dueReminders: () => apiGet<any>('/api/reminders/due'),
-  triggerReminder: (id: string) => apiPost<any>(`/api/reminders/${id}/trigger`, {}),
+  triggerReminder: (id: string, leaseToken?: string) => apiPost<any>(`/api/reminders/${id}/trigger`, { leaseToken }),
+  renewReminder: (id: string, leaseToken: string) => apiPost<any>(`/api/reminders/${id}/renew`, { leaseToken }),
   saveCalendarNote: (date: string, note: string) =>
     apiPost<any>('/api/calendar/note', { date, note }),
   deleteCalendarNote: (date: string) => apiPost<any>('/api/calendar/note/delete', { date }),

@@ -44,7 +44,7 @@ export const rpg = {
   startBoss: (bossId: string) => apiPost<any>('/api/boss/start', { bossId }),
   attackBoss: (action: string) => apiPost<any>('/api/boss/attack', { action }),
   fleeBoss: () => apiPost<any>('/api/boss/flee', {}),
-  useClassSkill: () => apiPost<any>('/api/skill/use', {}),
+  useClassSkill: (requestId?: string) => apiPost<any>('/api/skill/use', { requestId: requestId || globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}` }),
   claimAchievement: (id: string) => apiPost<any>(`/api/achievements/${id}/claim`, {}),
   // ── Phase P1: drag & drop reorder + trash restore ──
   reorderTasks: (mode: 'habit' | 'daily' | 'todo' | 'quest' | 'sport', items: { id: string; folderId?: string | null }[]) =>

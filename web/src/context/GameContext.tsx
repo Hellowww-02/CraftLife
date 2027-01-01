@@ -439,7 +439,10 @@ export const GameProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const saved = loadSavedState();
 
   const [user, setUser] = useState<UserProfile>(emptyUser);
-  const [lang, setLang] = useState<'id' | 'en'>(saved?.lang || 'en');
+  const [lang, setLangState] = useState<'id' | 'en'>(saved?.lang || 'en');
+  const setLang = useCallback((next: 'id' | 'en') => {
+    void loadMessages(next).then((applied) => { if (applied) setLangState(next); });
+  }, []);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(saved?.soundEnabled !== undefined ? saved.soundEnabled : true);
 
   // ── Server clock (parity TimeSync) ────────────────────────────────────────
@@ -639,7 +642,7 @@ export const GameProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       if (Array.isArray(data.chatMessages)) setChatMessages(data.chatMessages);
       if (data.guild) setGuild((prev) => ({ ...prev, ...data.guild }));
       if (Array.isArray(data.pvpChallenges)) setPvpChallenges(data.pvpChallenges);
-      if (data.lang === 'id' || data.lang === 'en') setLang(data.lang);
+      if (data.lang === 'id' || data.lang === 'en') setLangState(data.lang);
       applyBootstrapCatalogs(data);
       await loadMessages(data.lang === 'en' ? 'en' : 'id');
       // C07: tawarkan update sekali per sesi bila bootstrap membawa flag.
@@ -1273,8 +1276,13 @@ export const GameProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     rpg.attackBoss(act).then((res) => applyLive(res)).catch((e) => showToast('info', String(e?.message || e), ''));
   }, [applyLive, showToast]);
 
+  const skillRequestPending = useRef(false);
   const useClassSkill = useCallback(() => {
-    rpg.useClassSkill().then((res) => applyLive(res)).catch((e) => showToast('info', String(e?.message || e), ''));
+    if (skillRequestPending.current) return;
+    skillRequestPending.current = true;
+    rpg.useClassSkill().then((res) => applyLive(res))
+      .catch((e) => showToast('info', String(e?.message || e), ''))
+      .finally(() => { skillRequestPending.current = false; });
   }, [applyLive, showToast]);
 
   const fleeBoss = useCallback(() => {
@@ -1845,11 +1853,15 @@ export const GameProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     setAlarmDue([])
     alarmLockRef.current = false
     for (const r of dueList) {
-      life.triggerReminder(r.id).then((res) => applyLive(res)).catch(() => { /* abaikan */ })
+      life.triggerReminder(r.id, r.leaseToken).then((res) => applyLive(res)).catch(() => { /* abaikan */ })
     }
   }, [applyLive])
   useEffect(() => {
     const poll = () => {
+      if (alarmLockRef.current) {
+        for (const r of dueAlarmRef.current) if (r.leaseToken) void life.renewReminder(r.id, r.leaseToken).catch(() => {});
+        return;
+      }
       life.dueReminders().then((res) => {
         const dueList = (res?.due as any[]) || []
         if (!dueList.length) return

@@ -5,6 +5,7 @@ export type CloudStatus = {
   configured?: boolean;
   sdk_available?: boolean;
   keyring_available?: boolean;
+  session_persistence?: 'protected' | 'unavailable' | 'unknown';
   authenticated?: boolean;
   linked?: boolean;
   email?: string;
@@ -18,7 +19,7 @@ export type CloudStatus = {
   queue?: { pending?: number; retry?: number; done?: number; failed?: number };
   queue_failed_samples?: { last_error?: string; retry_count?: number; entity_type?: string }[];
   device?: { device_id?: string; device_name?: string; platform?: string };
-  personal?: { conflict_status?: string; remote_revision?: number };
+  personal?: { conflict_status?: string; remote_revision?: number; last_local_hash?: string | null };
   link?: { email?: string; last_sync_at?: string | null; status?: string };
 };
 
@@ -67,8 +68,8 @@ export async function cloudMigrateLocal() {
   );
 }
 
-export async function cloudConflict(choice: 'local' | 'cloud') {
-  return apiPost<{ ok: boolean; error?: string; status?: CloudStatus }>('/api/cloud/conflict', { choice });
+export async function cloudConflict(choice: 'local' | 'cloud', expected_revision?: number, expected_local_hash?: string | null) {
+  return apiPost<{ ok: boolean; error?: string; status?: CloudStatus }>('/api/cloud/conflict', { choice, expected_revision, expected_local_hash });
 }
 
 export async function cloudDevices() {

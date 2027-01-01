@@ -48,6 +48,8 @@ export const studio = {
     apiPost<any>('/api/learning/source-content', { notebookId, sourceId }),
   addSource: (notebookId: string, title: string, content: string, type?: string) =>
     apiPost<any>(`/api/learning/notebooks/${notebookId}/sources`, { title, content, type }),
+  addRichNoteSource: (notebookId: string, noteId: string, title: string, content: string, richHtml: string) =>
+    apiPost<any>(`/api/learning/notebooks/${notebookId}/sources`, { title, content, type: 'text', richHtml, noteId }),
   // C03: sumber URL — server yang fetch (website/YouTube terdeteksi otomatis).
   addSourceFromUrl: (notebookId: string, opts: { url: string; type: string; title?: string }) =>
     apiPost<any>(`/api/learning/notebooks/${notebookId}/sources`, opts),
@@ -93,7 +95,7 @@ export const studio = {
     apiPost<any>('/api/guild/boss/attack', { action }),
   startGuildBoss: (bossId: string, teamIds?: string[]) =>
     apiPost<any>('/api/guild/boss/start', { bossId, teamIds }),
-  guildSkill: () => apiPost<any>('/api/guild/skill', {}),
+  guildSkill: (requestId?: string) => apiPost<any>('/api/guild/skill', { requestId: requestId || globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}` }),
   guildQuickHeal: () => apiPost<any>('/api/guild/quick-heal', {}),
   guildRewards: () => apiGet<any>('/api/guild/rewards'),
   claimGuildReward: (id: string) => apiPost<any>(`/api/guild/rewards/${id}/claim`, {}),
