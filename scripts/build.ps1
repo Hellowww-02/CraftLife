@@ -11,17 +11,17 @@ if (-not (Test-Path ".\web\package.json")) {
 Write-Host "==> npm build web UI"
 if (Test-Path ".\translations.py") {
   python scripts\export_i18n.py
-  New-Item -ItemType Directory -Force -Path ".\web\public\i18n" | Out-Null
-  if (Test-Path ".\web\src\i18n\messages.json") {
-    Copy-Item ".\web\src\i18n\messages.json" ".\web\public\i18n\messages.json" -Force
-  }
+  if ($LASTEXITCODE -ne 0) { throw "i18n export failed" }
 }
 Push-Location .\web
 if (-not (Test-Path ".\node_modules")) {
   npm install
+  if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
 }
 npm run build
+$webBuildExit = $LASTEXITCODE
 Pop-Location
+if ($webBuildExit -ne 0) { throw "web build failed" }
 
 if (-not (Test-Path ".\web\dist\index.html")) {
   throw "web/dist/index.html not produced. Build the UI before packing the exe."
@@ -36,9 +36,27 @@ if ($LASTEXITCODE -ne 0) {
   throw "PyQt6-WebEngine missing QtWebEngineProcess.exe"
 }
 
+# A prepared public config is automatically included in the normal build.
+# It contains a publishable key, never a server secret, and is ignored by Git.
+$publicCloudConfig = ".\.release-public-cloud\public_cloud.json"
+$includePublicCloud = Test-Path -LiteralPath $publicCloudConfig -PathType Leaf
+if ($includePublicCloud) {
+  $env:CRAFTLIFE_BUNDLE_PUBLIC_CLOUD = "1"
+  Write-Host "==> Public cloud configuration will be bundled"
+} else {
+  Remove-Item Env:CRAFTLIFE_BUNDLE_PUBLIC_CLOUD -ErrorAction SilentlyContinue
+  Write-Warning "No public cloud build configuration found. This build needs external cloud configuration."
+}
+
 python -m PyInstaller --noconfirm --clean CraftLife.spec
+if ($LASTEXITCODE -ne 0) {
+  throw "PyInstaller failed with exit code $LASTEXITCODE"
+}
 
 $distRoot = Join-Path ".\dist" "CraftLife"
+if ($includePublicCloud -and -not (Test-Path (Join-Path $distRoot "_internal\public_cloud.json"))) {
+  throw "Cloud configuration was requested but is missing from the built package"
+}
 if (-not (Test-Path $distRoot)) {
   throw "dist\CraftLife missing after PyInstaller"
 }

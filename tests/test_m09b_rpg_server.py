@@ -156,16 +156,13 @@ class M09bQueueTest(_DbBase):
         self.assertIn("member_count", cols)
         self.assertIn("cloud_talents_cache", tables)
 
-    def test_unlock_talent_queues_cloud_command(self):
+    def test_unlock_talent_remains_local_d08(self):
         key = next(k for k, v in self.db.TALENTS.items()
                    if v["class"] == "warrior" and v["tier"] == 1)
         out = self.db.unlock_talent(self.uid, key)
         self.assertTrue(out["ok"], out)
-        jobs = self._jobs("talent_unlock")
-        self.assertEqual(len(jobs), 1)
-        payload = json.loads(jobs[0]["payload"])
-        self.assertEqual(payload["talent_key"], key)
-        self.assertIn("idempotency_key", payload)
+        self.assertEqual(self._jobs("talent_unlock"), [])
+        self.assertIn(key, self.db.get_talent_state(self.uid)["unlocked"])
 
     def test_claim_boss_reward_queues_catalog_command(self):
         conn = self.db.get_conn()
@@ -190,19 +187,12 @@ class M09bQueueTest(_DbBase):
 
 
 class M09bTalentMirrorTest(_DbBase):
-    def test_apply_cloud_talents_idempotent_and_spent_recomputed(self):
+    def test_old_cloud_talents_do_not_override_local_d08(self):
         payload = {"talents": ["warrior_t1_skin", "warrior_t1_power"]}
-        self.db.apply_cloud_talents(self.uid, payload)
-        self.db.apply_cloud_talents(self.uid, payload)
-        state = self.db.get_talent_state(self.uid)
-        self.assertEqual(state["unlocked"],
-                         {"warrior_t1_skin", "warrior_t1_power"})
-        conn = self.db.get_conn()
-        spent = conn.execute(
-            "SELECT talent_points_spent FROM users WHERE id=?",
-            (self.uid,)).fetchone()["talent_points_spent"]
-        conn.close()
-        self.assertEqual(spent, 2)
+        before = self.db.get_talent_state(self.uid)
+        self.assertEqual(self.db.apply_cloud_talents(self.uid, payload)['code'], 'talents_local_only')
+        self.assertEqual(self.db.get_talent_state(self.uid)['unlocked'], before['unlocked'])
+        self.assertEqual(self.db.get_talent_state(self.uid)['points'], before['points'])
 
     def test_talents_cache_roundtrip(self):
         self.db.save_cloud_talents(self.uid, {"talents": ["mage_t1_focus"]})
@@ -260,9 +250,11 @@ class M09bSyncHandlerTest(_DbBase):
                               "idempotency_key": "b-1"})
         svc = self._service_with_fake()
         svc._process_queue(self.uid)
-        self.assertIn(("talent", "warrior_t1_skin"), svc.cloud.calls)
+        self.assertNotIn(("talent", "warrior_t1_skin"), svc.cloud.calls)
         self.assertIn(("boss", "zombie", 4), svc.cloud.calls)
+        # Old talent jobs are retained in SQLite but suspended from dispatch.
         self.assertEqual(self._jobs("talent_unlock"), [])
+        self.assertEqual(self.db.get_conn().execute("SELECT COUNT(*) FROM sync_queue WHERE local_user_id=? AND entity_type='talent_unlock'", (self.uid,)).fetchone()[0], 1)
         self.assertEqual(self._jobs("boss_reward"), [])
 
 

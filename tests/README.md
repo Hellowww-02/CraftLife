@@ -1,4 +1,8 @@
-# CraftLife test suite (M02)
+# CraftLife Desktop v2.0.1 test suite
+
+Current candidate evidence: 56 Python modules, 702 tests run, 37 skipped;
+42 core and 91 web tests passed. PostgreSQL, legacy fixtures and native Windows
+checks remain incomplete. The M02 history below is retained as background.
 
 Established by milestone **M02** to satisfy roadmap decision **K20**: *no refactor
 starts until a test suite exists to catch the regressions a refactor causes.*

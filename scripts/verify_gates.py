@@ -477,9 +477,9 @@ def gate_design():
     --ct-t) dilaporkan sebagai warning dan tidak menggagalkan gate — yang
     menggagalkan adalah inkonsistensi, bukan cacat yang sudah diketahui.
     """
-    doc = os.path.join(ROOT, "DESIGN.md")
+    doc = os.path.join(ROOT, "Update_Rules", "DESIGN.md")
     if not os.path.exists(doc):
-        return False, "DESIGN.md tidak ada"
+        return False, "Update_Rules/DESIGN.md tidak ada"
     code, out = run([sys.executable, "scripts/export_design_tokens.py", "--check"], timeout=180)
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
     if code != 0:

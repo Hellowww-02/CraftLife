@@ -66,9 +66,12 @@ class _FakeCloud:
         self.get_snapshots_calls += 1
         return [{"document_key": "tracker_v1", "revision": 5, "payload": {}}]
 
-    def get_personal_snapshot_versions(self, document_key="tracker_v1", limit=10):
+    def get_personal_snapshot_metadata(self):
         self.get_versions_calls += 1
-        return list(self.versions)
+        return [dict(row, document_key="tracker_v1") for row in self.versions]
+
+    def get_personal_snapshot_versions(self, document_key="tracker_v1", limit=10):
+        raise AssertionError("archived revisions must not be used for current state")
 
     def append_entities(self, *a, **kw):
         return {"inserted": 0}
@@ -305,7 +308,7 @@ class SnapshotVersionCheckTest(unittest.TestCase):
         def boom(*a, **kw):
             raise RuntimeError("rpc tidak tersedia")
 
-        self.fake.get_personal_snapshot_versions = boom
+        self.fake.get_personal_snapshot_metadata = boom
         self.svc._pull_personal(self.uid)
         self.assertEqual(self.fake.get_snapshots_calls, 1)
 

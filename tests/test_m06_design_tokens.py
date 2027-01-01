@@ -32,7 +32,7 @@ TOKENS = os.path.join(REPO, "packages", "craftlife-core", "src", "design", "toke
 
 EXPECTED_THEMES = 12
 EXPECTED_ROOT_TOKENS = 40
-EXPECTED_CLASSES = 275
+EXPECTED_CLASSES = 291
 
 
 # --------------------------------------------------------------------------- #

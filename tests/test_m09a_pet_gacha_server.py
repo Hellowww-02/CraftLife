@@ -221,13 +221,17 @@ class M09aCloudApiSpinTest(_MirrorBase):
                   "dupe_exp": 0, "cost": 120, "gold": 880}
         fake_cloud = _FakeCloud(result, payload)
         fake_store = _FakeStore(self.db)
-        old_cloud, old_store = cloud_api.get_cloud_service, cloud_api.get_store
+        old_cloud, old_store, old_sync = cloud_api.get_cloud_service, cloud_api.get_store, cloud_api.get_sync_service
         cloud_api.get_cloud_service = lambda: fake_cloud
         cloud_api.get_store = lambda: fake_store
+        from unittest.mock import MagicMock
+        fake_sync = MagicMock()
+        cloud_api.get_sync_service = lambda: fake_sync
         try:
             out = cloud_api.pets_cloud_spin(self.uid, "idem-1")
         finally:
-            cloud_api.get_cloud_service, cloud_api.get_store = old_cloud, old_store
+            cloud_api.get_cloud_service, cloud_api.get_store, cloud_api.get_sync_service = old_cloud, old_store, old_sync
+        fake_sync.settle_boss_rewards_before_spin.assert_called_once_with(self.uid)
         self.assertTrue(out["ok"])
         self.assertTrue(out["cloud"])
         self.assertEqual(out["pet_id"], "cat")
