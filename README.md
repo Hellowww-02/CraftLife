@@ -4,7 +4,9 @@
 
 # CraftLife
 
-**CraftLife Desktop v2.0.1 — an offline-first, Minecraft-themed RPG for real life.**
+**CraftLife Desktop v2.0.1 — "Growth & Guild"**
+
+An offline-first, Minecraft-themed RPG for real life.
 
 Habits, quests, bosses, pets, money, health, learning, and social features —
 with your data in a local SQLite file you own.
@@ -52,7 +54,7 @@ sync and online social features, but the app never requires it.
   pages still available as a fallback), a 30-screen **Android** app, and an
   optional Supabase cloud. Cross-device coverage is incomplete; see the limitations below.
 
-## What's new in Desktop v2.0.1
+## What's new in Desktop v2.0.1 — "Growth & Guild"
 
 | Area | Desktop changes |
 |------|-----------------|
@@ -546,7 +548,7 @@ authorization. Do not claim a package or checksum has been created until it has.
 
 Full published notes live on the [Releases page](https://github.com/Hellowww-02/CraftLife/releases).
 
-- **Desktop v2.0.1** — recovery, Notes → Learning,
+- **Desktop v2.0.1 — "Growth & Guild"** — recovery, Notes → Learning,
   Guild rewards and redesign, buffs, forge, local agenda/reminders, talents and
   skills, and public cloud build configuration. See the [release notes](Update_Roadmap/RELEASE_NOTES_v2.0.1.md)
   for cloud limitations, migration and remaining release verification.
@@ -648,6 +650,6 @@ the exact error. Never attach `.env`, `craftlife.db`, or API keys.
 
 **Complete real quests. Keep your data. Level up your life.**
 
-*CraftLife Desktop v2.0.1*
+*CraftLife Desktop v2.0.1 — "Growth & Guild"*
 
 </div>

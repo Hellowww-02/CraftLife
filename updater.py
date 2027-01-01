@@ -1,6 +1,6 @@
 """CraftLife — auto-updater (Supabase atau GitHub Releases).
 
-D12 (2.0.1 release candidate): version anchors aligned; the maintainer reports
+D12 (2.0.1 "Growth & Guild" release candidate): version anchors aligned; the maintainer reports
 Windows no-.env cloud build works. Rebuild final candidate and verify artifacts;
 cloud authorization, full sync and legacy-upgrade verification remain pending.
 D11b (2026-12-02, implementation): optional public cloud release config;
