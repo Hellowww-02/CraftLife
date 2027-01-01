@@ -760,13 +760,43 @@ def _food_out(r: dict) -> dict:
 
 def handle_get(path: str, uid: int, qs=None):
     qs = qs or {}
+    if path.startswith('/api/calendar/agenda'):
+        import rules_auth
+        if rules_auth.is_strict():
+            return {'ok': False, 'error': 'desktop_only'}
+    if path == "/api/shop/enchant/preview":
+        item_id = (qs.get("itemId") or [""])[0]
+        return db.get_enchant_preview(uid, item_id)
+    if path == "/api/calendar/agenda/dates":
+        try:
+            year = int((qs.get("year") or [""])[0])
+            if not 1 <= year <= 9999:
+                raise ValueError("invalid_year")
+            rows = db.get_conn().execute("SELECT DISTINCT agenda_date FROM calendar_agenda_items WHERE user_id=? AND agenda_date>=? AND agenda_date<=? ORDER BY agenda_date", (uid, f"{year:04d}-01-01", f"{year:04d}-12-31")).fetchall()
+            return {"ok": True, "dates": [row[0] for row in rows]}
+        except (ValueError, TypeError):
+            return {"ok": False, "dates": []}
+    if path == "/api/calendar/agenda":
+        try:
+            return {"ok": True, "items": db.list_calendar_agenda(uid, (qs.get("date") or [""])[0])}
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc), "items": []}
+    if path == "/api/calendar/agenda/scheduler":
+        import agenda_scheduler
+        import rules_auth
+        return {"ok": True, "status": ({"available": False, "enabled": False, "code": "unsupported"}
+                if rules_auth.is_strict() else agenda_scheduler.scheduler_status())}
     # ── P7: Reminder parity ──
     if path == "/api/reminders/due":
         # Parity MainWindow._check_reminders (QTimer 5 detik): pending =
         # waktu <= sekarang, aktif, belum terpicu. Front-end poling ini,
         # bunyikan alarm loop, lalu POST /api/reminders/{id}/trigger.
-        return {"ok": True,
-                "due": [map_reminder(r) for r in db.get_pending_reminders(uid)]}
+        import agenda_scheduler
+        import rules_auth
+        if rules_auth.is_strict():
+            return {"ok": True, "due": [map_reminder(r) for r in db.get_pending_reminders(uid)]}
+        claimed = agenda_scheduler.claim_standalone_reminders(db.DB_PATH, user_id=uid)
+        return {"ok": True, "due": [{**map_reminder(r), "leaseToken": r["lease_token"]} for r in claimed]}
     # ── P4: HealthFoodPage parity (per-tanggal) ──
     if path == "/api/healthfood/day":
         day = _parse_day(qs)
@@ -1062,6 +1092,39 @@ def _last_sport_id(uid):
 
 
 def handle_post(path: str, uid: int, body: dict, parts: list):
+    if path.startswith('/api/calendar/agenda'):
+        import rules_auth
+        if rules_auth.is_strict():
+            return {'result': {'ok': False, 'code': 'desktop_only'}, 'skip_snap': True}
+    if path == "/api/calendar/agenda/scheduler":
+        import agenda_scheduler
+        import rules_auth
+        result = ({"ok": False, "code": "invalid_enabled"} if not isinstance(body.get("enabled"), bool) else
+                  {"ok": False, "code": "unsupported"} if rules_auth.is_strict() else
+                  agenda_scheduler.configure_scheduler(body["enabled"]))
+        return {"result": result, "skip_snap": True}
+    if path == "/api/calendar/agenda/scheduler/test":
+        import agenda_scheduler
+        import rules_auth
+        if rules_auth.is_strict() or not agenda_scheduler.scheduler_status().get("enabled"):
+            return {"result": {"ok": False, "code": "scheduler_disabled"}, "skip_snap": True}
+        try:
+            ok = agenda_scheduler.notify_windows(db.tr_db(user_id=uid, key="d06_test_title"),
+                                                  db.tr_db(user_id=uid, key="d06_test_body"))
+        except Exception:
+            ok = False
+        return {"result": {"ok": bool(ok)}, "skip_snap": True}
+    if path == "/api/calendar/agenda/save":
+        try:
+            result = db.save_calendar_agenda(uid, body.get("id"), body.get("date"), body.get("title"),
+                body.get("description", ""), body.get("time"), body.get("completed", False),
+                body.get("reminder", False))
+        except ValueError as exc:
+            result = {"ok": False, "code": str(exc)}
+        return {"result": result, "skip_snap": True}
+    if path == "/api/calendar/agenda/delete":
+        result = db.delete_calendar_agenda(uid, body.get("id"))
+        return {"result": result, "skip_snap": True}
     if path == "/api/sport":
         raw_diff = (body.get("difficulty") or "").lower()
         if raw_diff not in ("easy", "medium", "hard", "epic"):
@@ -1605,7 +1668,15 @@ def handle_post(path: str, uid: int, body: dict, parts: list):
         if parts[3] == "delete":
             db.delete_reminder(rid, uid)
             return {"result": {"ok": True}}
+        if parts[3] == "renew":
+            import agenda_scheduler
+            renewed = agenda_scheduler.renew_standalone_lease(db.DB_PATH, uid, rid, body.get("leaseToken", ""))
+            return {"result": {"ok": renewed}, "skip_snap": True}
         if parts[3] == "trigger":
+            if body.get("leaseToken"):
+                import agenda_scheduler
+                done = agenda_scheduler.finish_standalone_reminder(db.DB_PATH, uid, rid, body["leaseToken"])
+                return {"result": {"ok": done}}
             # Parity MainWindow._check_reminders: setelah alarm dibunyikan —
             # non-repeat → mark triggered; repeat → jadwalkan ke next occurrence
             # (get_next_reminder_datetime); jika tak ada next → nonaktif+triggered.

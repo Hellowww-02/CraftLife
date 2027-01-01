@@ -4,12 +4,12 @@
 
 # CraftLife
 
-**An offline-first, Minecraft-themed RPG for real life — now on desktop, Android, and cloud sync.**
+**CraftLife Desktop v2.0.1 — an offline-first, Minecraft-themed RPG for real life.**
 
 Habits, quests, bosses, pets, money, health, learning, and social features —
 with your data in a local SQLite file you own.
 
-[![Release](https://img.shields.io/badge/release-v2.0.0-5a8a2e)](https://github.com/Hellowww-02/CraftLife/releases/latest)
+[![Desktop](https://img.shields.io/badge/desktop-v2.0.1-5a8a2e)](https://github.com/Hellowww-02/CraftLife/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2B%20x64-0078D6)](https://github.com/Hellowww-02/CraftLife/releases/latest)
 [![Android](https://img.shields.io/badge/Android-7.0%2B%20(APK%20%2F%20AAB)-3DDC84)](https://github.com/Hellowww-02/CraftLife-Android-Version)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)](requirements.txt)
@@ -25,6 +25,17 @@ with your data in a local SQLite file you own.
 
 ---
 
+> **CraftLife Desktop v2.0.1:** This desktop update brings improved recovery,
+> Notes, Guild, local agenda, talents, skills and cloud configuration. A Windows
+> build has been reported working with cloud without an adjacent `.env`. The
+> final release package must be rebuilt and inspected before publication.
+> Android remains v2.0.0 and is outside this update.
+>
+> **Data safety:** D04 cloud synchronization is a limited handoff; multipart
+> publication, conflict and account-switch races remain open. Back up and verify
+> the complete SQLite database. Desktop talents, skills, agendas and new pet
+> spins are not fully synced to Android; see the release notes.
+
 ## About
 
 CraftLife turns everyday productivity into a role-playing game. Complete habits to
@@ -36,22 +47,32 @@ sync and online social features, but the app never requires it.
 
 - **Local first** — one SQLite database, stored on your machine, updated in place.
 - **No fake success** — online actions only complete after the server confirms.
-- **Two languages** — every screen ships in Indonesian and English (4,738 strings).
+- **Two languages** — the catalog contains 4,909 strings per language.
 - **Three platforms** — a 29-page React UI inside a PyQt6 desktop shell (legacy Qt
   pages still available as a fallback), a 30-screen **Android** app, and an
-  optional Supabase cloud that keeps every device in sync.
+  optional Supabase cloud. Cross-device coverage is incomplete; see the limitations below.
 
-## ✨ What's New in v2.0.0 — "Three Platforms, One Life"
+## What's new in Desktop v2.0.1
 
-| Area | Highlights |
-|------|------------|
-| 📱 **CraftLife for Android (new)** | The complete tracker + RPG + social experience on phones — Expo SDK 57, native navigation, 48 dp touch targets, 12 themes, offline-first cache with a Recovery UI. **Source and releases live in [CraftLife-Android-Version](https://github.com/Hellowww-02/CraftLife-Android-Version)** (being populated). |
-| ☁️ Cloud sync (opt-in) | Supabase-backed cross-device sync: row sync, change feed, and part-based document snapshots — the old 8 MB snapshot ceiling is gone. Server-authoritative RPG (pet gacha with pity, talents, achievements, boss rewards validated by Postgres RPCs). Online friends / chat / guilds / PvP / leaderboards. FCM push wiring end-to-end (activates when the operator supplies Firebase credentials). |
-| 🔒 Security & QA | A dedicated pentest suite over the internet-facing Rules API (request caps, malformed-header handling, JWT tampering/expiry/`alg=none` rejection, tenant isolation over real sockets); RLS audited across all 26 migrations; the long-standing theme contrast debt paid — every theme now meets WCAG AA. |
-| 🧩 Menu parity | Android's feature menu mirrors the desktop sidebar 1:1 — order and labels pinned by tests against `NavBar._TABS`, so parity is enforced, not claimed. |
-| 📦 Resilience | Part-based cloud snapshots, deterministic retry backoff with jitter, cache caps, and a dead-letter Recovery UI in Settings — interruptions leave no half-written data. |
+| Area | Desktop changes |
+|------|-----------------|
+| Account recovery | Display the stored security question; new answers are case-sensitive, while legacy answers transition safely. |
+| Notes & Learning | Transfer supported rich content and independent attachment copies. |
+| Guild | Reduce repeated reward dialogs, make local claims atomic, and redesign the Guild interface without removing its actions. |
+| Active buffs & Forge | Source-aware buff details, numeric display and server-backed forge previews. |
+| Agenda & reminders | Local calendar agenda and an opt-in Windows scheduled reminder component; Android synchronization is deferred. |
+| Talents & skills | Desktop-local class progression and one-use boss skills with serialized local effect/reward operations; cross-platform sync deferred. |
+| Cloud setup | A release build can embed an inspectable publishable configuration; users then do not need `.env` beside the executable. Server secrets never belong in the package. |
+| Pet spin & realtime | Desktop spins spend local gold; desktop spin results and pity do not yet sync to Android. |
 
-The Android app has its own home: **[github.com/Hellowww-02/CraftLife-Android-Version](https://github.com/Hellowww-02/CraftLife-Android-Version)**.
+See [v2.0.1 release notes](Update_Roadmap/RELEASE_NOTES_v2.0.1.md) for backup, migration, validation and known limitations. Existing cloud conflict issues have not been fully resolved.
+
+## v2.0.0 — historical context
+
+The earlier release introduced the Android client and additional cloud features.
+Its historical parity and QA documents do not establish that all v2.0.1 data
+syncs across devices or that all cloud conflict risks are resolved. Android has
+its own [repository](https://github.com/Hellowww-02/CraftLife-Android-Version).
 
 ## ✨ What's New in v1.7.4
 
@@ -301,21 +322,35 @@ gate modified a tracked file. Full details, including known gaps, are in
 
 ## Configuration
 
-All settings live inside the app. The only file you may need to touch is `.env`,
-placed next to the sources (or next to `CraftLife.exe` for installed copies):
+A release can include a **public**, extractable Supabase URL and publishable
+key so users need no `.env`. Public project values for the intended build are
+prepared in a Git-ignored local file; they are visible to users of a built app.
+No `public_cloud.json` is required in the source repository. The normal Windows
+build automatically includes public configuration when the ignored build-time
+file is present; otherwise cloud needs external configuration. See `Update_Roadmap/D11B_PUBLIC_CLOUD_PLAN.md`.
+No secret keys may be included. This does not certify server policies or sync.
 
-```ini
-SUPABASE_URL=https://xyzcompany.supabase.co
-SUPABASE_PUBLISHABLE_KEY=sb_publishable_...
-CRAFTLIFE_CLOUD_ENABLED=1
-CRAFTLIFE_SYNC_INTERVAL_SECONDS=300
-```
+Desktop uses local SQLite without cloud credentials. When the build already
+contains public cloud configuration, users do not need `.env`. For a source
+checkout or a build without bundled values, an optional external configuration
+can be made by copying `.env.example` to `.env` next to the sources or
+`CraftLife.exe`, then supplying a Supabase URL and **publishable/anon** key. An
+empty example alone does not supply credentials; configured bundled values may
+still be used. Never commit `.env`, ship it in a release, or put a
+service-role key, JWT secret, database password or other server secret in a
+client. The example separates server-only settings for operators; keep actual
+server secrets in the server environment or secret manager.
 
-Copy `.env.example` to `.env` and fill in your own values. Without a `.env`, the
-app runs fully offline and cloud features simply report "not configured". Never
-commit your `.env`, and never ship one inside a release archive. Only the
-publishable key belongs in a client — a service-role key must never be included
-anywhere.
+On Windows PowerShell: `if (-not (Test-Path .env)) { Copy-Item .env.example .env }`;
+on macOS/Linux: `cp -n .env.example .env`. With
+`python-dotenv` installed, `cloud_config.py` loads `.env` without overriding
+existing process environment variables. Some startup flags are read before that
+loader runs, so set those flags in the process environment before launch rather
+than relying on `.env`. Restart after configuration changes. Docker Compose
+uses its own interpolation and requires its server secrets; it is not needed
+for offline desktop. The Dockerfile currently declares `CRAFTLIFE_DATA_DIR`,
+but the inspected SQLite path code does not read it; do not rely on it to
+relocate desktop data.
 
 Feature flags used by the app:
 
@@ -363,8 +398,8 @@ CraftLife/
 ├── cloud_api.py          Cloud HTTP surface for the UI
 ├── cloud_service.py      Supabase client · sync_service.py · cloud_config.py
 ├── database.py           SQLite schema + all game logic (single source of truth)
-├── translations.py       UI strings, Indonesian + English (4,738 keys)
-├── updater.py            Auto-update from GitHub Releases (v1.7.4, SHA-256)
+├── translations.py       UI strings, Indonesian + English (4,909 keys)
+├── updater.py            Auto-update from GitHub Releases (v2.0.1 target)
 ├── learning_helper.py    Gemini prompts and Studio parameters
 ├── music_downloader.py   Download engine (yt-dlp)
 ├── mathtools.py          Math text and LaTeX conversion
@@ -388,7 +423,7 @@ CraftLife/
 │   ├── export_design_tokens.py  db.THEMES + index.css -> design/tokens.json (M06)
 │   ├── verify_gates.py   All §7 verification gates + tests, one command (used by CI)
 │   └── copy_qtwebengine.py  QtWebEngine helper (rarely needed)
-├── tests/                Python suite (484 tests) + harnesses + README
+├── tests/                Python suite + harnesses + README
 ├── .github/workflows/    ci.yml — runs scripts/verify_gates.py on push & PR
 ├── ../CraftLife-Android/  Android client (M07) — SEPARATE folder on purpose,
 │                          consumes @craftlife/core via a file: dependency.
@@ -419,7 +454,7 @@ client must share, so there is exactly **one** implementation of each
 | `utils/currency.ts` | The one money formatter (`formatMoney`, `currencySymbol`, `fromIdr`, …) |
 | `utils/serverClock.ts` · `utils/serverTime.ts` | Server-clock date handling — streaks and daily resets follow the server clock, never `new Date()` |
 | `api/client.ts` | HTTP client contract (`apiBase`, `apiGet`, `apiPost`, `apiUploadFile`, …) |
-| `i18n/messages.json` | Generated 4,738-key × 2-language catalogue |
+| `i18n/messages.json` | Generated 4,909-key × 2-language catalogue |
 
 Consuming it:
 
@@ -441,35 +476,20 @@ Two resolution paths, deliberately:
 
 ## Documentation
 
-Design docs and phase reports kept in the repo:
+| Document | Purpose |
+|----------|---------|
+| [Update rules](Update_Rules/UPDATE_RULES.md) | Active process, safeguards and release checks |
+| [Design contract](Update_Rules/DESIGN.md) | Theme tokens and historical measurement baseline |
+| [Desktop v2.0.1 roadmap](Update_Roadmap/UPDATE_ROADMAP_v2.0.1_DESKTOP.md) | D01–D12 scope and acceptance |
+| [Desktop v2.0.1 release notes](Update_Roadmap/RELEASE_NOTES_v2.0.1.md) | Release changes, limitations and verification |
+| [Commit manifest](Update_Roadmap/COMMIT_MANIFEST_v2.0.1.md) | Changed/new files for desktop commit review |
+| [Release operator runbook](Rules/OPERATOR_RELEASE.md) | Windows build, package inspection and authorization |
+| [Windows build guide](scripts/build_windows.md) | Source and build prerequisites |
+| [Test suite](tests/README.md) | Test commands and known skips |
+| [Cloud limitations](Update_Roadmap/D04_CLOUD_SYNC_STATUS.md) | Open D04 risks and scope |
 
-| Document | Contents |
-|----------|----------|
-| [UPDATE_RULES.md](UPDATE_RULES.md) | How update sessions are run (process reference) |
-| [tests/README.md](tests/README.md) | Test suite guide — harnesses, how to run, CI, known gaps |
-| [UPDATE_ROADMAP_A01_A14_v1.6.3.md](UPDATE_ROADMAP_A01_A14_v1.6.3.md) | v1.6.3 plan with per-phase evidence |
-| [UPDATE_ROADMAP_C01_C09_v1.6.4.md](UPDATE_ROADMAP_C01_C09_v1.6.4.md) | v1.6.4 plan with per-phase evidence |
-| [OPERATOR_RELEASE.md](OPERATOR_RELEASE.md) | **The** release operator runbook — desktop + Android + cloud (build → package → sign → tag → publish → verify → rollback) |
-| [RELEASE_NOTES_v1.6.4.md](RELEASE_NOTES_v1.6.4.md) | v1.6.4 GitHub Release notes |
-| [RELEASE_NOTES_v1.6.5.md](RELEASE_NOTES_v1.6.5.md) | v1.6.5 GitHub Release notes |
-| [RELEASE_NOTES_v1.6.7.md](RELEASE_NOTES_v1.6.7.md) | v1.6.7 GitHub Release notes |
-| [RELEASE_NOTES_v1.7.2.md](RELEASE_NOTES_v1.7.2.md) | v1.7.2 GitHub Release notes |
-| [RELEASE_NOTES_v1.7.4.md](RELEASE_NOTES_v1.7.4.md) | v1.7.4 GitHub Release notes |
-| [UPDATE_ROADMAP_I01_I07_v1.7.2.md](UPDATE_ROADMAP_I01_I07_v1.7.2.md) | v1.7.2 plan (I01–I07) |
-| [UPDATE_ROADMAP_L01_L10_v1.7.4.md](UPDATE_ROADMAP_L01_L10_v1.7.4.md) | v1.7.4 plan (L01–L10) |
-| [RELEASE_NOTES_v2.0.0.md](RELEASE_NOTES_v2.0.0.md) | v2.0.0 GitHub Release notes |
-| [VERIFIKASI_M12.md](VERIFIKASI_M12.md) · [QA_M13.md](QA_M13.md) | Android↔desktop parity audit (34 rows) and the v2.0.0 QA report |
-| [RELEASE_NOTES_v1.7.0.md](RELEASE_NOTES_v1.7.0.md) | v1.7.0 GitHub Release notes |
-| [UPDATE_ROADMAP_H01_H07_v1.7.0.md](UPDATE_ROADMAP_H01_H07_v1.7.0.md) | v1.7.0 plan (H01–H07) |
-| [2026-09-23-C01-C09-PHASE-SUMMARY.md](2026-09-23-C01-C09-PHASE-SUMMARY.md) | v1.6.4 consolidated phase report |
-| [UPDATE_ROADMAP_P47_P63.md](UPDATE_ROADMAP_P47_P63.md) | v1.6.0 fix roadmap |
-| [2026-09-08-P47-P63-PHASE-SUMMARY.md](2026-09-08-P47-P63-PHASE-SUMMARY.md) | v1.6.0 consolidated phase report |
-| [2026-09-11-P63-finalize-v1.6.0.md](2026-09-11-P63-finalize-v1.6.0.md) | v1.6.0 release log |
-| [PARITY_ROADMAP_P30_P46.md](PARITY_ROADMAP_P30_P46.md) | Phase-4 parity roadmap |
-| [CRAFTLIFE-PARITY-REPORT.md](CRAFTLIFE-PARITY-REPORT.md) | Cumulative parity report (P1–P19) |
-| [<CRAFTLIFE PHASE 3 FINAL PARITY REPORT.md>](<CRAFTLIFE PHASE 3 FINAL PARITY REPORT.md>) | Phase-3 parity report (P22–P29) |
-| [FINAL-PARITY-MATRIX.md](FINAL-PARITY-MATRIX.md) | Page-by-page parity matrix |
-| [UIUX_ROADMAP_U1_U12.md](UIUX_ROADMAP_U1_U12.md) | UI v2 "Craft Design System" roadmap |
+Older phase reports in `Update_Roadmap/` are historical evidence, not current
+release instructions.
 
 ## Data & storage
 
@@ -485,8 +505,8 @@ never contain a database or a `.env`.
 
 - Local passwords use PBKDF2-HMAC-SHA256 with salt, plus lockout, backup codes,
   and an optional app lock. Cloud refresh tokens use the OS keyring.
-- Cloud traffic goes over TLS with Supabase Auth and row-level security;
-  storage buckets are private.
+- Cloud traffic uses TLS and Supabase Auth; effective row/storage policies and
+  user isolation require project-specific verification. D04 sync limitations remain.
 - Your Gemini key (optional, for Learning) is stored locally and never sent to
   the cloud snapshot or the web bundle.
 - Direct chat is not end-to-end encrypted.
@@ -504,13 +524,11 @@ The script regenerates the web i18n files, builds the UI, runs PyInstaller, and
 places the result in `dist\CraftLife\`. Do not use `--optimize 2` or `--strip`
 (the AI SDK crashes on missing docstrings).
 
-To ship an auto-update (full runbook:
-[OPERATOR_RELEASE_v1.7.4.md](OPERATOR_RELEASE_v1.7.4.md)):
-
-1. Zip the **contents** of `dist\CraftLife\` (no `.env`, no `craftlife.db*`).
-2. Draft a GitHub Release with a tag newer than `APP_VERSION`, attach the zip
-   (plus a SHA-256 checksum), and publish.
-3. Clients pick it up from `/releases/latest` and apply it on restart.
+For the 2.0.1 release, follow the [operator runbook](Rules/OPERATOR_RELEASE.md).
+Build with the prepared public cloud configuration if users should not need an
+adjacent `.env`. Inspect the final archive, confirm no secrets or user data,
+calculate its actual SHA-256, and publish only after verification and explicit
+authorization. Do not claim a package or checksum has been created until it has.
 
 ## Troubleshooting
 
@@ -518,7 +536,7 @@ To ship an auto-update (full runbook:
 |---------|-----|
 | Blank page / "React UI has not been built" | `npm install` at the repo root, then `npm run build` |
 | `ERR_CONNECTION_REFUSED` on `:3000` | Use the API port `8765` in production; `:3000` is dev-only |
-| Cloud shows "not configured" | Put `.env` beside the exe/sources, then restart |
+| Cloud shows "not configured" | Check the bundled public configuration or the optional external configuration, then restart; see the operator runbook |
 | `PGRST205` on profiles | Supabase migrations have not been applied yet |
 | `QtWebEngineProcess.exe` missing | `pip install PyQt6-WebEngine` and rebuild |
 | Database locked | Run only one CraftLife process at a time |
@@ -526,7 +544,13 @@ To ship an auto-update (full runbook:
 
 ## Changelog
 
-Full notes live on the [Releases page](https://github.com/Hellowww-02/CraftLife/releases).
+Full published notes live on the [Releases page](https://github.com/Hellowww-02/CraftLife/releases).
+
+- **Desktop v2.0.1** — recovery, Notes → Learning,
+  Guild rewards and redesign, buffs, forge, local agenda/reminders, talents and
+  skills, and public cloud build configuration. See the [release notes](Update_Roadmap/RELEASE_NOTES_v2.0.1.md)
+  for cloud limitations, migration and remaining release verification.
+- **v2.0.0** — previous desktop/Android baseline; Android remains at 2.0.0.
 
 - **v1.7.4 "Spin & Spectrum"** (3–4 Oct 2026) — Content & feel:
   pets become a full gacha system and the ONLY pet path (spin with open
@@ -587,16 +611,11 @@ Full notes live on the [Releases page](https://github.com/Hellowww-02/CraftLife/
 
 ## Roadmap
 
-- 🚧 Android + cloud sync migration (M01–M14): M01–M14 selesai: v2.0.0 "Three Platforms, One Life" (parity di VERIFIKASI_M12.md, QA di QA_M13.md, rilis di RELEASE_NOTES_v2.0.0.md; bukti perangkat fisik diverifikasi pengguna pasca-rilis).
-  (Offline & reliabilitas): plafon 8 MB snapshot dihapus lewat payload
-  part inkremental (G5 tertutup), backoff ber-jitter, cache Android
-  berpagar, dan Recovery UI di Settings. Berikutnya M14 (Rilis v2.0.0).
-  Pengguna lokal tidak berubah.
-- ✅ Commit Phase C (C01–C09) — v1.6.4 "Study & Stability" (Learning · Database
-  & Updater · Date Utilities).
-- Closed-app push notifications, attachment malware scanning, deeper anti-cheat
-  for server-scored features, Linux/macOS packaging.
-- Cloud-side: applying migrations live, scheduled attachment purge.
+- Verify the 2.0.1 Windows release build, no-`.env` cloud smoke, package review,
+  backup/restore and outstanding cloud and legacy verification.
+- Address the documented D04 cloud conflict and account-switch risks separately.
+- Plan Android support for desktop-local agenda, talents, skills and pet spin
+  sync in a later Android update.
 
 ## Contributing
 
@@ -629,6 +648,6 @@ the exact error. Never attach `.env`, `craftlife.db`, or API keys.
 
 **Complete real quests. Keep your data. Level up your life.**
 
-*CraftLife v1.7.4 — "Spin & Spectrum"*
+*CraftLife Desktop v2.0.1*
 
 </div>

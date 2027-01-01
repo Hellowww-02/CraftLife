@@ -14,6 +14,7 @@ from sync_service import get_sync_service
 _bg_stop = threading.Event()
 _bg_thread: Optional[threading.Thread] = None
 _bg_user_id: Optional[int] = None
+_bg_lock = threading.Lock()
 
 
 def _public_link(link):
@@ -45,6 +46,7 @@ def _public_personal(personal):
     return {
         "conflict_status": personal.get("conflict_status") or "none",
         "remote_revision": personal.get("remote_revision") or 0,
+        "last_local_hash": personal.get("last_local_hash"),
         "last_pushed_at": personal.get("last_pushed_at"),
         "last_pulled_at": personal.get("last_pulled_at"),
     }
@@ -108,6 +110,9 @@ def public_status(uid: int) -> dict:
         pass
     raw = service.cloud_status(uid)
     link = _public_link(raw.get("link"))
+    # The singleton may currently be signed in as a different local account.
+    account_matches = bool(link and link.get("status") != "signed_out" and raw.get("authenticated") and link.get("cloud_user_id")
+                           and str(link.get("cloud_user_id")) == str(raw.get("cloud_user_id") or ""))
     # Lewat store, bukan `database` langsung: cloud_api.py dikunci oleh tes AST
     # M05d agar tidak punya satu pun referensi `db`.
     _state_row = get_store().get_cloud_service_state(uid)
@@ -143,12 +148,13 @@ def public_status(uid: int) -> dict:
         "configured": bool(raw.get("configured")),
         "sdk_available": bool(raw.get("sdk_available")),
         "keyring_available": bool(raw.get("keyring_available")),
-        "authenticated": bool(raw.get("authenticated")),
+        "session_persistence": raw.get("session_persistence") or "unknown",
+        "authenticated": account_matches,
         # P26: `linked` hanya true bila sesi benar2 aktif (authenticated). Setelah
         # sign_out, baris cloud_user_links lama tetap ada di DB, jadi tanpa gate ini
         # `linked` tetap true dan tombol Sign-In/Buat Akun ter-disable permanen.
-        "linked": bool(link) and bool(raw.get("authenticated")),
-        "email": (link or {}).get("email") or raw.get("email") or "",
+        "linked": account_matches,
+        "email": (link or {}).get("email") or "",
         # Kuota/penangguhan. Saat Supabase menjawab 402 (egress free tier habis,
         # project dibatasi) sync berhenti sendiri dan keadaan ini yang memberi
         # tahu pengguna apa yang terjadi. Tanpa ini yang terlihat hanya "sync
@@ -169,7 +175,7 @@ def public_status(uid: int) -> dict:
         "queue_failed_samples": failed,
         "device": _public_device(raw.get("device")),
         "personal": _public_personal(raw.get("personal")),
-        "realtime_connected": bool(raw.get("realtime_connected")),
+        "realtime_connected": account_matches and bool(raw.get("realtime_connected")),
         "last_error": (raw.get("last_error") or "")[:300],
     }
 
@@ -352,6 +358,7 @@ def handle_post(path: str, uid: int, body: dict):
         return {"ok": True, "link": linked, "status": public_status(uid)}
 
     if path == "/api/cloud/logout":
+        stop_desktop_cloud_loop(uid)
         cloud.sign_out(uid)
         return {"ok": True, "status": public_status(uid)}
 
@@ -377,9 +384,9 @@ def handle_post(path: str, uid: int, body: dict):
     if path == "/api/cloud/conflict":
         choice = str(body.get("choice") or "").lower()
         if choice in ("local", "keep_local"):
-            result = sync.resolve_personal_conflict_keep_local(uid)
+            result = sync.resolve_personal_conflict_keep_local(uid, body.get("expected_revision"), body.get("expected_local_hash"))
         elif choice in ("cloud", "use_cloud", "remote"):
-            result = sync.resolve_personal_conflict_use_cloud(uid)
+            result = sync.resolve_personal_conflict_use_cloud(uid, body.get("expected_revision"), body.get("expected_local_hash"))
         else:
             return {"ok": False, "error": "invalid_choice"}
         out = _sync_out(result)  # H06: ok:false selalu membawa error/code
@@ -904,6 +911,7 @@ def pets_cloud_spin(uid: int, idem: str) -> dict:
     insufficient_balance) diteruskan ke pemanggil apa adanya.
     """
     cloud = get_cloud_service()
+    get_sync_service().settle_boss_rewards_before_spin(uid)
     result = cloud.spin_pet_cloud(idem) or {}
     payload = {}
     try:
@@ -934,35 +942,49 @@ def refresh_cloud_talents(uid: int) -> dict:
     return payload
 
 
-def start_desktop_cloud_loop(local_user_id: int) -> None:
-    """Background sync + realtime even when the UI is WebEngine, not MainWindow."""
+def stop_desktop_cloud_loop(local_user_id: Optional[int] = None) -> None:
+    """Stop future sync attempts without blocking the UI on a network request."""
     global _bg_thread, _bg_user_id
+    with _bg_lock:
+        if local_user_id is not None and _bg_user_id != int(local_user_id):
+            return
+        _bg_stop.set()
+        _bg_thread = None
+        _bg_user_id = None
+
+
+def start_desktop_cloud_loop(local_user_id: int) -> None:
+    """Background sync for the selected local user, with a per-loop stop event."""
+    global _bg_thread, _bg_user_id, _bg_stop
     from cloud_config import load_cloud_config
-
-    _bg_user_id = int(local_user_id)
-    if _bg_thread and _bg_thread.is_alive() and _bg_user_id == int(local_user_id):
-        return
-
+    uid = int(local_user_id)
     interval = max(15, int(load_cloud_config().sync_interval_seconds or 60))
-    _bg_stop.set()
-    _bg_stop.clear()
-
-    def run():
-        uid = int(local_user_id)
-        svc = get_sync_service()
-        try:
-            if get_store().get_cloud_user_link(uid):
-                svc.ensure_session(uid)
-                svc.start_realtime(uid)
-                svc.sync_now(uid)
-        except Exception:
-            pass
-        while not _bg_stop.wait(interval):
+    with _bg_lock:
+        if _bg_thread and _bg_thread.is_alive() and _bg_user_id == uid:
+            return
+        old_user = _bg_user_id
+        _bg_stop.set()
+        stop = threading.Event()
+        _bg_stop = stop
+        _bg_user_id = uid
+        if old_user is not None and old_user != uid:
             try:
-                if get_store().get_cloud_user_link(uid):
-                    svc.sync_now(uid)
+                get_cloud_service().unsubscribe_realtime()
             except Exception:
                 pass
 
-    _bg_thread = threading.Thread(target=run, daemon=True, name="CraftLifeCloudLoop")
-    _bg_thread.start()
+        def run():
+            svc = get_sync_service()
+            while not stop.is_set():
+                try:
+                    if get_store().get_cloud_user_link(uid) and svc.ensure_session(uid) and not stop.is_set():
+                        svc.start_realtime(uid)
+                        if not stop.is_set():
+                            svc.sync_now(uid)
+                except Exception:
+                    pass  # Local work remains available; next loop retries.
+                if stop.wait(interval):
+                    break
+
+        _bg_thread = threading.Thread(target=run, daemon=True, name="CraftLifeCloudLoop")
+        _bg_thread.start()

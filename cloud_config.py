@@ -1,7 +1,8 @@
-"""Environment-only configuration for CraftLife's optional Supabase integration."""
+"""Optional cloud settings: external overrides and bundled public defaults."""
 from __future__ import annotations
 
 import os
+import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +20,19 @@ try:
     load_dotenv(dotenv_path=ENV_PATH, override=False)
 except ImportError:
     pass
+
+
+def _bundled_public_config() -> tuple[str, str]:
+    # PyInstaller one-dir/one-file resources live under _MEIPASS, not beside .exe.
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    try:
+        data = json.loads((base / "public_cloud.json").read_text(encoding="utf-8"))
+        url, key = data.get("url", ""), data.get("publishable_key", "")
+        if not isinstance(url, str) or not isinstance(key, str):
+            return "", ""
+        return url.strip().rstrip("/"), key.strip()
+    except (OSError, ValueError, AttributeError):
+        return "", ""
 
 
 @dataclass(frozen=True)
@@ -45,12 +59,13 @@ def load_cloud_config() -> CloudConfig:
         interval = max(15, int(os.getenv("CRAFTLIFE_SYNC_INTERVAL_SECONDS", "60")))
     except ValueError:
         interval = 60
-    return CloudConfig(
-        url=(os.getenv("SUPABASE_URL", "").strip()
-             or os.getenv("NEXT_PUBLIC_SUPABASE_URL", "").strip()).rstrip("/"),
-        publishable_key=(os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip()
-                         or os.getenv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", "").strip()
-                         or os.getenv("SUPABASE_ANON_KEY", "").strip()),
-        enabled=enabled,
-        sync_interval_seconds=interval,
-    )
+    url = (os.getenv("SUPABASE_URL", "").strip()
+           or os.getenv("NEXT_PUBLIC_SUPABASE_URL", "").strip()).rstrip("/")
+    key = (os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip()
+           or os.getenv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", "").strip()
+           or os.getenv("SUPABASE_ANON_KEY", "").strip())
+    # A partial override stays unconfigured: never mix credentials for projects.
+    if not url and not key:
+        url, key = _bundled_public_config()
+    return CloudConfig(url=url, publishable_key=key, enabled=enabled,
+                       sync_interval_seconds=interval)

@@ -31,3 +31,7 @@ reportlab>=4.0.0
 # --- klien cloud: dibutuhkan jalur cloud-linked --------------------------
 supabase>=2.10.0
 tzlocal>=4.0.0
+
+# D02: rich note import sanitization
+bleach[css]>=6.1.0
+beautifulsoup4>=4.12.0

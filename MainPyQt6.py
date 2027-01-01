@@ -75,7 +75,7 @@ from PyQt6.QtWidgets import (
     QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
     QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy,
     QSlider, QSpacerItem, QSpinBox, QSplitter, QStackedWidget, QSystemTrayIcon,
-    QTabBar, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit,
+    QTabBar, QTabWidget, QTableWidget, QTableWidgetItem, QTextBrowser, QTextEdit,
     QTimeEdit, QToolButton, QTreeWidget, QTreeWidgetItem,
     QTreeWidgetItemIterator, QVBoxLayout, QWidget, QGraphicsView, QGraphicsScene,
     QGraphicsProxyWidget
@@ -1094,6 +1094,12 @@ def _cloud_relationship_gone(error) -> bool:
             or "not found" in text or "does not exist" in text)
 
 
+def _cloud_session_matches(local_user_id):
+    """Do not use a singleton cloud session belonging to another local user."""
+    from sync_service import get_sync_service
+    return get_sync_service().ensure_session(local_user_id)
+
+
 def _queue_cloud_couple_end(user_id, relationship):
     """Best-effort akhiri Couple di cloud TIDAK memblokir alur offline-first.
     RPC dijalankan di background thread; bila gagal (selain relasi-hilang)
@@ -1105,7 +1111,7 @@ def _queue_cloud_couple_end(user_id, relationship):
     def job():
         from cloud_service import get_cloud_service
         cloud = get_cloud_service()
-        if cloud.authenticated or cloud.restore_session(user_id):
+        if _cloud_session_matches(user_id):
             cloud.end_couple_relationship(cloud_id)
             return True
         return False
@@ -6869,9 +6875,9 @@ class ShopPage(QWidget):
         # ── Buff summary ──────────────────────────────────────────────────────
         buffs = db.get_all_active_buffs(self.user_id)
         if buffs:
-            self._buff_bar.setText("⚡ Buff Aktif :  " + "  ·  ".join(buffs))
+            self._buff_bar.setText(tr("buff_bar_title") + " :  " + "  ·  ".join(buffs))
         else:
-            self._buff_bar.setText("⚡ Buff Aktif :  Tidak ada buff aktif.")
+            self._buff_bar.setText(tr("buff_bar_title") + " :  " + tr("buff_bar_empty"))
 
         # ── Items ─────────────────────────────────────────────────────────────
         # Filter: item craft_only disembunyikan; item seasonal hanya saat event
@@ -6957,11 +6963,12 @@ class ShopPage(QWidget):
 
                     # ✨ Enchanting (equipment saja)
                     elvl = owned[iid].get("enchant_level", 0) or 0
-                    if elvl > 0:
-                        el = QLabel(tr("enchant_level_tag", lvl=elvl))
-                        el.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                        el.setStyleSheet("color:#a97fff; font-size:11px; font-weight:bold;")
-                        cl.addWidget(el)
+                    el = QLabel(f"{'★' * min(max(elvl, 0), db.ENCHANT_MAX_LEVEL)}{'☆' * max(0, db.ENCHANT_MAX_LEVEL - elvl)}  " + tr("d07_level_short", level=elvl, max=db.ENCHANT_MAX_LEVEL))
+                    el.setAccessibleName(tr("d07_level", level=elvl, max=db.ENCHANT_MAX_LEVEL))
+                    el.setToolTip(tr("d07_level", level=elvl, max=db.ENCHANT_MAX_LEVEL))
+                    el.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    el.setStyleSheet("color:#a97fff; font-size:11px; font-weight:bold;")
+                    cl.addWidget(el)
                     if elvl >= db.ENCHANT_MAX_LEVEL:
                         mx = QLabel(tr("enchant_max_tag"))
                         mx.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -7711,6 +7718,7 @@ class GuildPage(QWidget):
                         skill_name=skill.get('name', 'Unknown'),
                         skill_cost=skill.get('mp_cost', 0))
         skill_label = QLabel(skill_text)
+        skill_label.setToolTip(tr(f"d09_skill_{user.get('avatar_class', 'warrior')}") + "\n" + tr("d09_duration") + "\n" + tr("d09_local_note"))
         skill_label.setStyleSheet(f"color:{_T('text')}; font-size:12px;")
         layout.addWidget(skill_label, 1)
 
@@ -7782,7 +7790,7 @@ class GuildPage(QWidget):
             try:
                 from cloud_service import get_cloud_service
                 cloud=get_cloud_service()
-                if cloud.authenticated or cloud.restore_session(self.user_id):
+                if _cloud_session_matches(self.user_id):
                     self._load_online_guild(cloud)
                     return
             except Exception as error:
@@ -7799,6 +7807,8 @@ class GuildPage(QWidget):
         gid = u.get("guild_id")
         if not gid:
             self._no_guild()
+            # Rewards belong to the user, including those earned before leaving a guild.
+            self._show_unclaimed_rewards(self._root)
             return
 
         data = db.get_guild(gid)
@@ -10407,7 +10417,13 @@ class ProfilePage(QWidget):
         self._fill_title_cb()
 
     def _set_class(self, cls_id: str):
-        r = db.change_class(self.user_id, cls_id)
+        current = db.get_user(self.user_id) or {}
+        if cls_id != current.get("avatar_class"):
+            reply = QMessageBox.question(self, tr("d08_class_confirm_title"), tr("d08_class_confirm"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        r = db.change_class(self.user_id, cls_id, confirmed=True)
         if r["ok"]:
             SND.notify()
             _show(self, tr("berhasil_title"), r["msg"], "success")
@@ -10440,8 +10456,8 @@ class ProfilePage(QWidget):
 
     def _save_security(self):
         question = self.question_combo.currentText()
-        answer = self.answer_input.text().strip()
-        if not answer:
+        answer = self.answer_input.text()
+        if not answer.strip():
             _show(self, tr("msg_error"), tr("security_questions_not_empty"), "error")
             return
         db.set_security_question(self.user_id, question, answer)
@@ -10513,16 +10529,17 @@ class _CloudAccountDialog(QDialog):
 
 class _CloudSyncWorker(QObject):
     finished = pyqtSignal(object)
-    def __init__(self, local_user_id, action="sync"):
+    def __init__(self, local_user_id, action="sync", conflict_revision=None, conflict_local_hash=None):
         super().__init__(); self.local_user_id=local_user_id; self.action=action
+        self.conflict_revision=conflict_revision; self.conflict_local_hash=conflict_local_hash
     def run(self):
         try:
             from sync_service import get_sync_service
             service=get_sync_service()
             if self.action=="keep_local":
-                result=service.resolve_personal_conflict_keep_local(self.local_user_id)
+                result=service.resolve_personal_conflict_keep_local(self.local_user_id, self.conflict_revision, self.conflict_local_hash)
             elif self.action=="use_cloud":
-                result=service.resolve_personal_conflict_use_cloud(self.local_user_id)
+                result=service.resolve_personal_conflict_use_cloud(self.local_user_id, self.conflict_revision, self.conflict_local_hash)
             elif self.action=="retry":
                 result=service.retry_failed_now(self.local_user_id)
             else:
@@ -10539,7 +10556,7 @@ class _CloudDeviceManagerDialog(QDialog):
         super().__init__(parent);self.local_user_id=local_user_id;self.device=db.get_or_create_cloud_device(local_user_id)
         from cloud_service import get_cloud_service
         self.cloud=get_cloud_service()
-        if not (self.cloud.authenticated or self.cloud.restore_session(local_user_id)):raise RuntimeError(tr("cloud_auth_required"))
+        if not (_cloud_session_matches(local_user_id)):raise RuntimeError(tr("cloud_auth_required"))
         self.setWindowTitle(tr("cloud_devices_title"));self.setMinimumSize(600,480);self.setStyleSheet(build_ss())
         layout=QVBoxLayout(self);layout.addWidget(_lbl(tr("cloud_devices_info"),"sub",10));self.list=QListWidget();layout.addWidget(self.list,1)
         row=QHBoxLayout();row.addWidget(_btn(tr("cloud_device_rename"),"solid",self._rename,32));row.addWidget(_btn(tr("cloud_device_revoke"),"danger",self._revoke,32));row.addWidget(_btn(tr("cloud_device_revoke_others"),"danger",self._revoke_others,32));row.addStretch();row.addWidget(_btn(tr("notif_close"),"flat",self.accept,32));layout.addLayout(row);self._load()
@@ -11004,9 +11021,13 @@ class SettingsPage(QWidget):
             from sync_service import get_sync_service
             status=get_sync_service().cloud_status(self.user_id);link=status.get("link") or {};queue=status.get("queue") or {};personal=status.get("personal") or {}
             conflict=personal.get("conflict_status")=="needs_resolution"
+            account_matches=bool(link and link.get("status")!="signed_out" and status.get("authenticated")
+                                 and link.get("cloud_user_id") and str(link.get("cloud_user_id"))==str(status.get("cloud_user_id") or ""))
+            self._cloud_conflict_revision=personal.get("remote_revision") if conflict else None
+            self._cloud_conflict_local_hash=personal.get("last_local_hash") if conflict else None
             if not status.get("configured"):
                 text=tr("cloud_status_not_configured")
-            elif link:
+            elif account_matches:
                 base=tr("cloud_status_linked",email=link.get("email",""),pending=queue.get("pending",0)+queue.get("retry",0),last=link.get("last_sync_at") or tr("cloud_never"))
                 realtime=tr("cloud_realtime_on") if status.get("realtime_connected") else tr("cloud_realtime_connecting")
                 phase3=tr("cloud_personal_conflict") if conflict else tr("cloud_personal_revision",revision=personal.get("remote_revision",0))
@@ -11016,7 +11037,7 @@ class SettingsPage(QWidget):
             else:
                 text=tr("cloud_status_ready_unlinked")
             self.cloud_status_lbl.setText(text)
-            configured=bool(status.get("configured") and status.get("sdk_available"));linked=bool(link) and configured
+            configured=bool(status.get("configured") and status.get("sdk_available"));linked=account_matches and configured
             self.cloud_link_btn.setEnabled(configured);self.cloud_sync_btn.setEnabled(linked);self.cloud_migrate_btn.setEnabled(linked);self.cloud_devices_btn.setEnabled(linked);self.cloud_inspect_btn.setEnabled(linked);self.cloud_retry_btn.setEnabled(linked);self.cloud_signout_btn.setEnabled(bool(link))
             # Tampilkan hint error terakhir jika ada job retry
             try:
@@ -11049,7 +11070,7 @@ class SettingsPage(QWidget):
                 self._cloud_thread=None;self._cloud_worker=None
         self.cloud_sync_btn.setEnabled(False);self.cloud_keep_local_btn.setEnabled(False);self.cloud_use_remote_btn.setEnabled(False)
         self.cloud_status_lbl.setText(tr("cloud_syncing"))
-        self._cloud_thread=QThread(self);self._cloud_worker=_CloudSyncWorker(self.user_id,action);self._cloud_worker.moveToThread(self._cloud_thread)
+        self._cloud_thread=QThread(self);self._cloud_worker=_CloudSyncWorker(self.user_id,action,getattr(self,"_cloud_conflict_revision",None),getattr(self,"_cloud_conflict_local_hash",None));self._cloud_worker.moveToThread(self._cloud_thread)
         self._cloud_thread.started.connect(self._cloud_worker.run);self._cloud_worker.finished.connect(self._on_cloud_sync_done)
         self._cloud_worker.finished.connect(self._cloud_thread.quit);self._cloud_worker.finished.connect(self._cloud_worker.deleteLater)
         self._cloud_thread.finished.connect(self._cleanup_cloud_thread);self._cloud_thread.finished.connect(self._cloud_thread.deleteLater)
@@ -11542,7 +11563,7 @@ class NotifPopup(QDialog):
         try:
             from cloud_service import get_cloud_service
             cloud=get_cloud_service()
-            if cloud.authenticated or cloud.restore_session(self.user_id):self.cloud=cloud
+            if _cloud_session_matches(self.user_id):self.cloud=cloud
         except Exception:pass
 
     def _refresh_cloud(self,before=None,on_done=None):
@@ -11681,7 +11702,7 @@ class LeaderboardPage(QWidget):
             cloud=get_cloud_service()
 
             def job():
-                if not (cloud.authenticated or cloud.restore_session(AppState.user_id)):
+                if not (_cloud_session_matches(AppState.user_id)):
                     raise RuntimeError("no_cloud_session")
                 return (cloud.get_online_guild_leaderboard(50) if mode=="cloud_guild" else cloud.get_global_productivity_leaderboard(30,50))
 
@@ -12121,7 +12142,7 @@ class FriendsPage(QWidget):
         if not db.get_cloud_user_link(self.user_id): return None
         from cloud_service import get_cloud_service
         service=get_cloud_service()
-        if not (service.authenticated or service.restore_session(self.user_id)):
+        if not (_cloud_session_matches(self.user_id)):
             raise RuntimeError(tr("cloud_auth_required"))
         return service
 
@@ -12314,7 +12335,7 @@ class ChatDialog(QDialog):
             try:
                 from cloud_service import get_cloud_service
                 self.cloud=get_cloud_service()
-                if self.cloud.authenticated or self.cloud.restore_session(user_id):
+                if _cloud_session_matches(user_id):
                     self.cloud_conversation_id=str(self.cloud.get_or_create_direct_conversation(self.cloud_friend_id))
                     db.save_cloud_conversation(user_id,friend_id,self.cloud_conversation_id)
                     self.cloud_mode=True
@@ -12421,7 +12442,7 @@ class ChatDialog(QDialog):
         try:
             if self.cloud_mode and self.cloud_conversation_id:
                 def job():
-                    if not (self.cloud.authenticated or self.cloud.restore_session(self.user_id)):
+                    if not (_cloud_session_matches(self.user_id)):
                         return None
                     self._refresh_cloud_page()
                     self.cloud.mark_conversation_read(self.cloud_conversation_id)
@@ -12953,7 +12974,7 @@ class ResetPasswordBySecurityDialog(QDialog):
             self.msg_label.setText(tr("reset_no_sq"))
             return
         self.user_id = row["id"]
-        self.security_question = row["security_question"]
+        self.security_question = db.security_question_label(row["security_question"], AppState.get_language())
         self._step2()
 
     def _step2(self):
@@ -12961,7 +12982,7 @@ class ResetPasswordBySecurityDialog(QDialog):
         layout = self.layout()
         layout.addWidget(_lbl(tr("reset_password_security_question"), size=12))
         layout.addWidget(_lbl(self.security_question, size=12, bold=True))
-        self.answer_input = _input(tr("reset_password_answer"))
+        self.answer_input = _input(tr("reset_password_answer"), password=True)
         layout.addWidget(self.answer_input)
         btn = _btn(tr("reset_password_verify"), "solid", self._verify)
 
@@ -12970,11 +12991,12 @@ class ResetPasswordBySecurityDialog(QDialog):
         layout.addWidget(self.msg_label)
 
     def _verify(self):
-        answer = self.answer_input.text().strip()
-        if not answer:
+        answer = self.answer_input.text()
+        if not answer.strip():
             self.msg_label.setText(tr("reset_answer_empty"))
             return
         if db.verify_security_answer(self.user_id, answer):
+            self._verified_answer = answer
             self._step3()
         else:
             self.msg_label.setText(tr("reset_answer_wrong"))
@@ -12990,6 +13012,11 @@ class ResetPasswordBySecurityDialog(QDialog):
         self.confirm_pass = _input(tr("reset_password_confirm"), password=True)
         layout.addWidget(self.new_pass)
         layout.addWidget(self.confirm_pass)
+        self.replacement_answer = None
+        if db.security_answer_is_legacy(self.user_id):
+            layout.addWidget(_lbl(tr("d01_legacy_answer_hint"), size=12))
+            self.replacement_answer = _input(tr("d01_new_answer"), password=True)
+            layout.addWidget(self.replacement_answer)
         btn = _btn(tr("reset_password_btn"), "solid", self._reset)
         layout.addWidget(btn)
         self.msg_label = _lbl("", "sub", 12)
@@ -13004,12 +13031,12 @@ class ResetPasswordBySecurityDialog(QDialog):
         if p1 != p2:
             self.msg_label.setText(tr("login_pw_mismatch"))
             return
-        r = db.reset_password_by_security(self.user_id, p1)
+        r = db.reset_password_by_security(self.user_id, p1, self.replacement_answer.text() if self.replacement_answer else None, self._verified_answer)
         if r["ok"]:
             _show(self, tr("berhasil_title"), tr("reset_success_msg"), "success")
             self.accept()
         else:
-            self.msg_label.setText(r["msg"])
+            self.msg_label.setText(tr("d01_new_answer_required") if r["msg"] == "security_answer_upgrade_required" else r["msg"])
 
     def _clear(self):
         # Hapus semua widget dari layout
@@ -15429,6 +15456,9 @@ class CalendarPage(QWidget):
             note_edit.setText(self.notes.get(date_str, ""))
         layout.addWidget(note_edit)
 
+        agenda_btn = _btn(tr("d06_agenda"), slot=lambda: self._open_agenda_dialog(date_str))
+        layout.addWidget(agenda_btn)
+
         # Tombol
         button_box = QDialogButtonBox()
         save_btn = button_box.addButton(tr("dialog_save"), QDialogButtonBox.ButtonRole.AcceptRole)
@@ -15441,6 +15471,90 @@ class CalendarPage(QWidget):
 
         layout.addWidget(button_box)
         dlg.exec()
+
+    def _open_agenda_dialog(self, date_str):
+        import uuid
+        import agenda_scheduler
+        dlg = QDialog(self)
+        dlg.setWindowTitle(tr("d06_agenda") + " — " + date_str)
+        dlg.resize(600, 650)
+        dlg.setStyleSheet(build_ss())
+        lay = QVBoxLayout(dlg)
+        notice = QLabel(tr("d06_local_notice")); notice.setWordWrap(True); lay.addWidget(notice)
+        info = QLabel(tr("d06_scheduler_hint")); info.setWordWrap(True); lay.addWidget(info)
+        sched = QPushButton(); lay.addWidget(sched)
+        test_notification = QPushButton(tr("d06_test_button")); lay.addWidget(test_notification)
+        state = QLabel(); state.setWordWrap(True); lay.addWidget(state)
+        listing = QListWidget(); lay.addWidget(listing)
+        title = QLineEdit(); title.setPlaceholderText(tr("d06_title")); title.setMaxLength(200); lay.addWidget(title)
+        description = QTextEdit(); description.setPlaceholderText(tr("d06_description")); description.setMaximumHeight(90); lay.addWidget(description)
+        clock = QLineEdit(); clock.setPlaceholderText(tr("d06_time") + " — HH:MM"); lay.addWidget(clock)
+        remind = QCheckBox(tr("d06_remind")); lay.addWidget(remind)
+        form_buttons = QHBoxLayout(); lay.addLayout(form_buttons)
+        add = QPushButton(tr("d06_add")); edit = QPushButton(tr("d06_edit"))
+        done = QPushButton(tr("d06_complete")); remove = QPushButton(tr("d06_delete"))
+        for button in (add, edit, done, remove): form_buttons.addWidget(button)
+        current = {"id": None, "completed": False}
+
+        def refresh_scheduler():
+            status = agenda_scheduler.scheduler_status()
+            sched.setEnabled(status.get("available", False))
+            test_notification.setEnabled(status.get("enabled", False))
+            sched.setText(tr("d06_scheduler_off" if status.get("enabled") else "d06_scheduler_on"))
+            state.setText(tr("d06_scheduler_enabled" if status.get("enabled") else
+                             "d06_scheduler_disabled" if status.get("available") else "d06_scheduler_unavailable"))
+        def switch_scheduler():
+            result = agenda_scheduler.configure_scheduler(not agenda_scheduler.scheduler_status().get("enabled"))
+            if not result.get("ok"):
+                QMessageBox.warning(dlg, tr("msg_error"), tr("d06_scheduler_failed"))
+            refresh_scheduler()
+        def send_test():
+            try:
+                success = agenda_scheduler.notify_windows(tr("d06_test_title"), tr("d06_test_body"))
+            except Exception:
+                success = False
+            QMessageBox.information(dlg, tr("d06_scheduler"), tr("d06_test_submitted" if success else "d06_scheduler_failed"))
+        def refresh():
+            listing.clear()
+            for row in db.list_calendar_agenda(self.user_id, date_str):
+                line = f"{'☑' if row['completed'] else '☐'} {row['local_time'] or '--:--'}  {row['title']} {'🔔' if row['reminder_enabled'] else ''}"
+                item = QListWidgetItem(line); item.setData(Qt.ItemDataRole.UserRole, row); listing.addItem(item)
+        def select(item):
+            row = item.data(Qt.ItemDataRole.UserRole)
+            current.update(id=row['id'], completed=bool(row['completed']))
+            title.setText(row['title']); description.setPlainText(row['description'])
+            clock.setText(row['local_time'] or ''); remind.setChecked(bool(row['reminder_enabled']))
+        def clear():
+            current.update(id=None, completed=False)
+            title.clear(); description.clear(); clock.clear(); remind.setChecked(False)
+        def save(editing=False):
+            if editing and not current['id']: return
+            try:
+                db.save_calendar_agenda(self.user_id, current['id'] if editing else str(uuid.uuid4()),
+                    date_str, title.text(), description.toPlainText(), clock.text() or None,
+                    current['completed'] if editing else False, remind.isChecked())
+                clear(); refresh()
+            except ValueError:
+                QMessageBox.warning(dlg, tr("msg_error"), tr("d06_error"))
+        def toggle():
+            item = listing.currentItem()
+            if not item: return
+            row = item.data(Qt.ItemDataRole.UserRole)
+            db.save_calendar_agenda(self.user_id,row['id'],date_str,row['title'],row['description'],
+                                    row['local_time'],not bool(row['completed']),bool(row['reminder_enabled']))
+            clear(); refresh()
+        def delete():
+            item = listing.currentItem()
+            if not item: return
+            if QMessageBox.question(dlg,tr("confirm_title"),tr("d06_delete_confirm")) == QMessageBox.StandardButton.Yes:
+                db.delete_calendar_agenda(self.user_id,item.data(Qt.ItemDataRole.UserRole)['id'])
+                clear(); refresh()
+        listing.itemClicked.connect(select)
+        sched.clicked.connect(switch_scheduler)
+        test_notification.clicked.connect(send_test)
+        add.clicked.connect(lambda: save(False)); edit.clicked.connect(lambda: save(True))
+        done.clicked.connect(toggle); remove.clicked.connect(delete)
+        refresh_scheduler(); refresh(); dlg.exec()
 
     def _save_note(self, date_str, note, dialog):
         if note.strip():
@@ -16719,9 +16833,10 @@ class NotesPage(QWidget):
         note = db.get_note(self.current_note_id, self.user_id)
         if not note:
             return
-        title = note.get("title") or "Untitled"
-        plain = self._html_to_text(note.get("content") or "")
-        if not plain:
+        title = self.title_edit.text().strip() or note.get("title") or "Untitled"
+        current_html = self._unscale_html(self.content_edit.toHtml(), self._current_zoom)
+        plain = self.content_edit.toPlainText().strip()
+        if not plain and "<img" not in current_html.lower() and not db.get_note_attachments(self.user_id, self.current_note_id):
             _show(self, tr("msg_error"), tr("notes_to_learning_empty"), "error")
             return
 
@@ -16761,7 +16876,13 @@ class NotesPage(QWidget):
             _show(self, tr("msg_error"), tr("notes_to_learning_need_notebook"), "error")
             return
         try:
-            db.add_learning_source(notebook_id, self.user_id, "note", title, "", plain[:80000])
+            from rich_note import clean_note_html
+            rich_html, attachments = clean_note_html(current_html, self.user_id, self.current_note_id, db)
+            db.add_learning_source(notebook_id, self.user_id, "note", title, "", plain[:80000],
+                                   rich_html=rich_html, rich_attachments=attachments)
+        except ValueError as error:
+            _show(self, tr("msg_error"), tr(str(error)), "error")
+            return
         except Exception as error:
             _show(self, tr("msg_error"), str(error), "error")
             return
@@ -18614,9 +18735,8 @@ QSplitter::handle {{ background: transparent; }}
     def _view_source(self, item):
         source_id = item.data(Qt.ItemDataRole.UserRole)
         try:
-            sources = db.get_learning_sources(self.current_notebook_id, self.user_id)
-            source = next((s for s in sources if s["id"] == source_id), None)
-            if not source:
+            source = db.get_learning_source(source_id, self.user_id)
+            if not source or source.get("notebook_id") != self.current_notebook_id:
                 return
             dlg = QDialog(self)
             dlg.setWindowTitle(source["title"])
@@ -18633,10 +18753,34 @@ QSplitter::handle {{ background: transparent; }}
                    chars=self._format_char_count(len(source.get("content") or ""))),
                 "sub", 10,
             ))
-            text = QTextEdit()
+            text = QTextBrowser()
             text.setReadOnly(True)
-            text.setPlainText((source.get("content") or "")[:20000])
+            text.setOpenExternalLinks(True)
+            if source.get("rich_html"):
+                text.setHtml(source["rich_html"])
+            else:
+                text.setPlainText((source.get("content") or "")[:20000])
             lay.addWidget(text, 1)
+            try:
+                attachments = json.loads(source.get("rich_attachments") or "[]")
+            except (ValueError, TypeError):
+                attachments = []
+            if attachments:
+                import base64
+                lay.addWidget(_lbl(tr("d02_attachments"), "sub", 10))
+                for attachment in attachments:
+                    def save_attachment(checked=False, item=attachment):
+                        name = os.path.basename(item.get("name") or "attachment")
+                        path, _ = QFileDialog.getSaveFileName(dlg, tr("d02_attachments"), name)
+                        if path:
+                            try:
+                                with open(path, "wb") as output:
+                                    output.write(base64.b64decode(item.get("data") or "", validate=True))
+                            except Exception:
+                                _show(dlg, tr("msg_error"), tr("d02_attachment_download_failed"), "error")
+                    button = QPushButton(attachment.get("name") or "attachment")
+                    button.clicked.connect(save_attachment)
+                    lay.addWidget(button)
             close_row = QHBoxLayout()
             close_row.addStretch()
             close_row.addWidget(_btn(tr("btn_close"), "solid", dlg.accept))
@@ -22471,7 +22615,7 @@ QWidget#lovePage QLabel#lovePromptText {{
         relationship=(db.get_couple_context(self.user_id).get("relationship") or {})
         from cloud_service import get_cloud_service
         cloud=get_cloud_service()
-        if not cloud.authenticated and not cloud.restore_session(self.user_id):
+        if not _cloud_session_matches(self.user_id):
             raise RuntimeError(tr("cloud_auth_required"))
         if not space_id:
             try:
@@ -23949,7 +24093,16 @@ class OnboardingWizard(QDialog):
             cls = self._selected_class()
             u = db.get_user(uid) or {}
             if cls and cls != u.get("avatar_class"):
-                db.change_class(uid, cls)
+                state = db.get_talent_state(uid)
+                if state.get("unlocked") or state.get("points"):
+                    answer = QMessageBox.question(self, tr("d08_class_confirm_title"), tr("d08_class_confirm"),
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+                    if answer != QMessageBox.StandardButton.Yes:
+                        return
+                outcome = db.change_class(uid, cls, confirmed=True)
+                if not outcome.get("ok"):
+                    _show(self, tr("gagal_title"), outcome.get("msg", ""), "error")
+                    return
         except Exception as e:
             log.warning(f"Onboarding set class gagal: {e}")
         # 2. Buat habit dari input yang terisi
@@ -24256,6 +24409,9 @@ class TalentTreeDialog(QDialog):
         st = db.get_talent_state(self.user_id)
         pts = _lbl(tr("talents_points", n=st["points"]), "sub", 12, True)
         self._vbox.addWidget(pts)
+        notice = _lbl(tr("d08_local_only"), "sub", 10)
+        notice.setWordWrap(True)
+        self._vbox.addWidget(notice)
         for tier in (1, 2, 3):
             gb = QGroupBox(tr("talents_tier", n=tier,
                               lvl=tier * db.TALENT_POINT_PER_LEVELS))
@@ -24283,7 +24439,7 @@ class TalentTreeDialog(QDialog):
         else:
             chk = db.can_unlock_talent(self.user_id, node["key"])
             if chk.get("ok"):
-                v.addWidget(_btn(tr("talents_unlock"), "gold",
+                v.addWidget(_btn(tr("d08_unlock_cost", cost=node["cost"]), "gold",
                                  lambda: self._unlock(node["key"]), 32))
             else:
                 reason = chk.get("reason")
@@ -24927,35 +25083,33 @@ class MainWindow(QMainWindow):
         print(f"Media error: {error}")
 
     def _check_reminders(self):
-        if not AppState.user_id:
+        if not AppState.user_id or getattr(self, '_d06_reminder_alert_active', False):
             return
-        reminders = db.get_pending_reminders(AppState.user_id)
-        for r in reminders:
-            self._show_reminder_alert(r)
-            repeat_type = r.get("repeat_type", "none")
-            if repeat_type != "none":
-                next_dt = db.get_next_reminder_datetime(
-                    r["reminder_datetime"],
-                    repeat_type,
-                    r.get("repeat_days", "")
-                )
-                if next_dt:
-                    db.update_reminder(
-                        r["id"],
-                        AppState.user_id,
-                        reminder_datetime=next_dt,
-                        triggered=0,
-                        is_active=1
-                    )
-                else:
-                    db.update_reminder(
-                        r["id"],
-                        AppState.user_id,
-                        is_active=0,
-                        triggered=1
-                    )
-            else:
-                db.mark_reminder_triggered(r["id"], AppState.user_id)
+        import agenda_scheduler
+        uid = AppState.user_id
+        reminders = agenda_scheduler.claim_standalone_reminders(db.DB_PATH, user_id=uid)
+        if not reminders:
+            return
+        self._d06_reminder_alert_active = True
+        renewer = QTimer(self)
+        def renew():
+            for reminder in reminders:
+                try:
+                    agenda_scheduler.renew_standalone_lease(db.DB_PATH, uid, reminder['id'], reminder['lease_token'])
+                except Exception:
+                    pass
+        renewer.timeout.connect(renew)
+        renewer.start(20000)
+        try:
+            while reminders:
+                reminder = reminders[0]
+                self._show_reminder_alert(reminder)
+                agenda_scheduler.finish_standalone_reminder(db.DB_PATH, uid, reminder['id'], reminder['lease_token'])
+                reminders.remove(reminder)
+        finally:
+            renewer.stop()
+            renewer.deleteLater()
+            self._d06_reminder_alert_active = False
 
     def _show_reminder_alert(self, reminder):
         """Tampilkan dialog reminder dengan suara looping sampai OK diklik."""
@@ -25206,4 +25360,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--d06-agenda-worker" in sys.argv:
+        import agenda_scheduler
+        sys.exit(agenda_scheduler.run_worker(db.DB_PATH))
     main()

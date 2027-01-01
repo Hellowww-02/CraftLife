@@ -101,6 +101,21 @@ except ImportError:
 _KEYRING_SERVICE = "CraftLife Supabase"
 
 
+def _secure_keyring_available():
+    """Only platform-protected keyring providers are accepted; never plaintext fallbacks."""
+    if not KEYRING_AVAILABLE:
+        return False
+    try:
+        backend = keyring.get_keyring()
+        module = type(backend).__module__
+        allowed = ("keyring.backends.Windows", "keyring.backends.macOS",
+                   "keyring.backends.SecretService", "keyring.backends.kwallet")
+        return module in allowed and float(backend.priority) > 0
+    except Exception:
+        return False
+
+
+
 def _response_data(response):
     if response is None:
         return None
@@ -136,6 +151,9 @@ class CloudService:
         self.current_cloud_user_id: Optional[str] = None
         self.current_email: str = ""
         self.last_error: str = ""
+        self.persistence_state = "unknown"
+        self._credential_local_id = None
+        self._auth_subscription = None
         self._realtime_channel = None
         self._realtime_thread = None
         self._realtime_stop = threading.Event()
@@ -164,7 +182,8 @@ class CloudService:
         return {
             "configured": self.configured,
             "sdk_available": SUPABASE_AVAILABLE,
-            "keyring_available": KEYRING_AVAILABLE,
+            "keyring_available": _secure_keyring_available(),
+            "session_persistence": self.persistence_state,
             "authenticated": self.authenticated,
             "cloud_user_id": self.current_cloud_user_id,
             "email": self.current_email,
@@ -207,6 +226,47 @@ class CloudService:
         self.current_email = str(_value(user, "email", email))
         return {"user": user, "session": session}
 
+    def _store_refresh_token(self, local_user_id, token):
+        if not token or not _secure_keyring_available():
+            self.persistence_state = "unavailable"
+            self.last_error = "secure_storage_unavailable"
+            return False
+        try:
+            keyring.set_password(_KEYRING_SERVICE, f"local:{local_user_id}", token)
+            self.persistence_state = "protected"
+            if self.last_error == "secure_storage_unavailable":
+                self.last_error = ""
+            return True
+        except Exception:
+            self.persistence_state = "unavailable"
+            self.last_error = "secure_storage_unavailable"
+            return False
+
+    def _watch_auth_rotation(self, local_user_id):
+        if self._auth_subscription:
+            try:
+                self._auth_subscription.unsubscribe()
+            except Exception:
+                pass
+        self._auth_subscription = None
+        self._credential_local_id = local_user_id
+        def on_change(event, session):
+            if self._credential_local_id != local_user_id or not session:
+                return
+            session_user = _value(session, "user")
+            session_id = str(_value(session_user, "id", "") or "")
+            if session_id != str(self.current_cloud_user_id or ""):
+                return
+            refresh = str(_value(session, "refresh_token", "") or "")
+            if refresh:
+                self._store_refresh_token(local_user_id, refresh)
+        try:
+            self._auth_subscription = self._require_client().auth.on_auth_state_change(on_change)
+        except Exception:
+            # Without rotation events the initial token may become stale.
+            self.persistence_state = "unavailable"
+            self.last_error = "secure_storage_unavailable"
+
     def link_local_account(self, local_user_id: int, auth_result: dict):
         import database as db
         user, session = auth_result.get("user"), auth_result.get("session")
@@ -217,51 +277,88 @@ class CloudService:
             raise RuntimeError("A verified sign-in session is required before linking")
         if not confirmed:
             raise RuntimeError("Verify the email address before linking this account")
+        # Insecure or unavailable stores never receive tokens. The current session
+        # remains usable, but the UI must clearly say it will not persist.
+        self._store_refresh_token(local_user_id, str(_value(session, "refresh_token", "") or ""))
         db.save_cloud_user_link(local_user_id, cloud_id, email, "linked")
-        refresh_token = str(_value(session, "refresh_token", ""))
-        if refresh_token and KEYRING_AVAILABLE:
-            keyring.set_password(_KEYRING_SERVICE, f"local:{local_user_id}", refresh_token)
         self.current_cloud_user_id, self.current_email = cloud_id, email
+        self._watch_auth_rotation(local_user_id)
         self.upsert_profile_from_local(local_user_id)
-        return {"ok": True, "cloud_user_id": cloud_id, "email": email}
+        return {"ok": True, "cloud_user_id": cloud_id, "email": email,
+                "session_persistence": self.persistence_state}
 
     def restore_session(self, local_user_id: int) -> bool:
         import database as db
         link = db.get_cloud_user_link(local_user_id)
-        if not link or not KEYRING_AVAILABLE:
+        if not link or link.get("status") == "signed_out":
             return False
-        token = keyring.get_password(_KEYRING_SERVICE, f"local:{local_user_id}")
+        if not _secure_keyring_available():
+            self.persistence_state = "unavailable"
+            self.last_error = "secure_storage_unavailable"
+            return False
+        try:
+            token = keyring.get_password(_KEYRING_SERVICE, f"local:{local_user_id}")
+        except Exception:
+            # Do not expose provider exception text: it can contain credentials.
+            self.last_error = "secure_storage_unavailable"
+            return False
         if not token:
             return False
         try:
             result = self._require_client().auth.refresh_session(token)
             user, session = _auth_user(result), _auth_session(result)
-            if not user or not session:
+            returned_id = str(_value(user, "id", "") or "")
+            if not user or not session or not returned_id:
+                self.current_cloud_user_id = None
+                self.current_email = ""
+                self.last_error = "cloud_restore_failed"
                 return False
-            self.current_cloud_user_id = str(_value(user, "id"))
+            if returned_id != str(link.get("cloud_user_id") or ""):
+                self.current_cloud_user_id = None
+                self.current_email = ""
+                self.last_error = "cloud_account_mismatch"
+                return False
+            self.current_cloud_user_id = returned_id
+            self.last_error = ""
             self.current_email = str(_value(user, "email", link.get("email", "")))
             new_token = str(_value(session, "refresh_token", ""))
-            if new_token:
-                keyring.set_password(_KEYRING_SERVICE, f"local:{local_user_id}", new_token)
+            self._store_refresh_token(local_user_id, new_token)
+            self._watch_auth_rotation(local_user_id)
             return True
-        except Exception as exc:
-            self.last_error = str(exc)
+        except Exception:
+            self.last_error = "cloud_restore_failed"
             return False
 
     def sign_out(self, local_user_id: Optional[int] = None):
-        self.unsubscribe_realtime()
-        if self.client:
-            try:
-                self.client.auth.sign_out()
-            except Exception:
-                pass
-        if local_user_id is not None and KEYRING_AVAILABLE:
+        import database as db
+        link = db.get_cloud_user_link(local_user_id) if local_user_id is not None else {}
+        if link:
+            db.save_cloud_user_link(local_user_id, link.get("cloud_user_id"), link.get("email") or "", "signed_out")
+        matches = not link or str(link.get("cloud_user_id") or "") == str(self.current_cloud_user_id or "")
+        if matches:
+            self._credential_local_id = None
+            if self._auth_subscription:
+                try:
+                    self._auth_subscription.unsubscribe()
+                except Exception:
+                    pass
+                self._auth_subscription = None
+            self.unsubscribe_realtime()
+            if self.client:
+                try:
+                    self.client.auth.sign_out()
+                except Exception:
+                    pass
+            self.current_cloud_user_id = None
+            self.current_email = ""
+            self.persistence_state = "unknown"
+        if local_user_id is not None and _secure_keyring_available():
             try:
                 keyring.delete_password(_KEYRING_SERVICE, f"local:{local_user_id}")
             except Exception:
-                pass
-        self.current_cloud_user_id = None
-        self.current_email = ""
+                # Marked signed-out locally even if OS token deletion failed.
+                self.last_error = "secure_storage_unavailable"
+        return {"ok": True}
 
     def rpc(self, function_name: str, params: Optional[dict] = None):
         response = self._require_auth().rpc(function_name, params or {}).execute()
@@ -611,6 +708,13 @@ class CloudService:
     def get_personal_snapshots(self):
         response=(self._require_auth().table("personal_snapshots").select("*")
                   .order("server_updated_at",desc=True).execute())
+        return _response_data(response) or []
+
+    def get_personal_snapshot_metadata(self):
+        # The versions table archives *previous* revisions, not the current
+        # row. Never use it to decide that a download may be skipped.
+        response = (self._require_auth().table("personal_snapshots")
+                    .select("document_key,revision,content_hash,server_updated_at").execute())
         return _response_data(response) or []
 
     def get_personal_snapshot_versions(self, document_key="tracker_v1", limit=10):
@@ -1015,12 +1119,11 @@ class CloudService:
         client = self._require_auth()
         if self._realtime_thread and self._realtime_thread.is_alive():
             return self._realtime_thread
-        session = client.auth.get_session()
-        if not session:
+        if not client.auth.get_session():
             raise RuntimeError("No Supabase session is available for Realtime")
-        access_token = _value(session, "access_token", "")
-        refresh_token = _value(session, "refresh_token", "")
-        self._realtime_stop.clear()
+        expected_user = self.current_cloud_user_id
+        stop = threading.Event()
+        self._realtime_stop = stop
         self._realtime_connected.clear()
 
         def dispatch(table_name, payload):
@@ -1032,11 +1135,16 @@ class CloudService:
         async def connect_once():
             async_client = await acreate_client(self.config.url, self.config.publishable_key)
             try:
-                try:
-                    await async_client.auth.set_session(access_token, refresh_token)
-                except Exception:
-                    await async_client.auth.refresh_session(refresh_token)
-                channel = async_client.channel(f"craftlife-realtime-{self.current_cloud_user_id}")
+                session = client.auth.get_session()
+                if not session or self.current_cloud_user_id != expected_user or stop.is_set():
+                    raise RuntimeError("Realtime session changed")
+                access_token = _value(session, "access_token", "")
+                if not access_token:
+                    raise RuntimeError("Realtime session missing access token")
+                # Avoid giving a second auth client the refresh token: it can rotate
+                # the token independently and invalidate the primary session.
+                await async_client.realtime.set_auth(access_token)
+                channel = async_client.channel(f"craftlife-realtime-{expected_user}")
                 tables = (
                     "friendships", "couple_relationships", "love_space_photos",
                     "messages", "message_reactions", "message_attachments", "conversation_typing", "user_presence", "social_notifications",
@@ -1054,10 +1162,44 @@ class CloudService:
                         lambda payload, table_name=table: dispatch(table_name, payload),
                         table=table, schema="public",
                     )
-                self._realtime_channel = await channel.subscribe()
+                # Older realtime SDKs return from subscribe before the server
+                # acknowledges the join. Wait for the callback, not the return.
+                joined = asyncio.Event()
+                join_error = []
+                def on_subscription(state, error=None):
+                    name = str(getattr(state, "value", state)).upper()
+                    if name.endswith("SUBSCRIBED"):
+                        joined.set()
+                    elif any(name.endswith(x) for x in ("CHANNEL_ERROR", "TIMED_OUT", "CLOSED")):
+                        join_error.append(name)
+                        joined.set()
+                self._realtime_channel = await channel.subscribe(on_subscription)
+                await asyncio.wait_for(joined.wait(), timeout=30)
+                if join_error:
+                    raise RuntimeError("Realtime subscription failed: " + join_error[0])
                 self._realtime_connected.set()
-                while not self._realtime_stop.is_set():
+                if self.last_error == "cloud_realtime_unavailable":
+                    self.last_error = ""
+                dispatch("reconnected", {})  # Reconcile changes missed while offline.
+                current_token = access_token
+                ticks = 0
+                while not stop.is_set():
                     await asyncio.sleep(0.5)
+                    ticks += 1
+                    if self.current_cloud_user_id != expected_user:
+                        raise RuntimeError("Realtime session changed")
+                    if hasattr(async_client.realtime, "is_connected") and not async_client.realtime.is_connected:
+                        raise RuntimeError("Realtime connection lost")
+                    if hasattr(channel, "is_joined") and not channel.is_joined:
+                        raise RuntimeError("Realtime channel disconnected")
+                    if ticks % 20 == 0:
+                        latest = client.auth.get_session()
+                        token = _value(latest, "access_token", "") if latest else ""
+                        if not token:
+                            raise RuntimeError("Realtime session expired")
+                        if token != current_token:
+                            await async_client.realtime.set_auth(token)
+                            current_token = token
             finally:
                 self._realtime_connected.clear()
                 try:
@@ -1069,16 +1211,16 @@ class CloudService:
 
         async def runner():
             delay = 1
-            while not self._realtime_stop.is_set():
+            while not stop.is_set():
                 try:
                     await connect_once()
                     delay = 1
                 except Exception as exc:
-                    if self._realtime_stop.is_set():
+                    if stop.is_set():
                         break
-                    self.last_error = f"Realtime: {exc}"
+                    self.last_error = "cloud_realtime_unavailable"
                     self._realtime_reconnects += 1
-                    log.warning("Realtime disconnected; retry in %ss: %s", delay, exc)
+                    log.warning("Realtime disconnected; retry in %ss", delay)
                     await asyncio.sleep(delay)
                     delay = min(30, delay * 2)
 
@@ -1086,8 +1228,8 @@ class CloudService:
             try:
                 asyncio.run(runner())
             except Exception as exc:
-                self.last_error = f"Realtime: {exc}"
-                log.warning("Realtime stopped: %s", exc)
+                self.last_error = "cloud_realtime_unavailable"
+                log.warning("Realtime stopped")
             finally:
                 self._realtime_connected.clear()
 
@@ -1101,10 +1243,13 @@ class CloudService:
         self._realtime_stop.set()
         self._realtime_connected.clear()
         thread = self._realtime_thread
-        if thread and thread.is_alive():
+        if thread and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2)
-        self._realtime_thread = None
-        self._realtime_channel = None
+        # If a network operation is still unwinding, keep its thread reference so
+        # a new subscription cannot overlap and share mutable connection state.
+        if not thread or not thread.is_alive():
+            self._realtime_thread = None
+            self._realtime_channel = None
 
     def request_account_deletion(self):
         return self.rpc("request_account_deletion")

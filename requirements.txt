@@ -40,3 +40,5 @@ supabase>=2.10.0
 python-dotenv>=1.0.1
 keyring>=25.0.0
 Pillow>=10.0.0
+# D02: sanitize rich note previews
+bleach[css]>=6.1.0

@@ -3236,13 +3236,8 @@ def handle_post(path: str, uid: int, body: dict, parts: list):
             sid = nid = 0
         if not sid or not nid:
             return {"result": {"ok": False, "msg": "learning_not_found"}, "skip_snap": True}
-        src_row = None
-        try:
-            for s in db.get_learning_sources(nid, uid) or []:
-                if int(s.get("id") or 0) == sid:
-                    src_row = s
-                    break
-        except Exception:
+        src_row = db.get_learning_source(sid, uid)
+        if src_row and int(src_row.get("notebook_id") or 0) != nid:
             src_row = None
         if not src_row:
             return {"result": {"ok": False, "msg": "learning_not_found"}, "skip_snap": True}
@@ -3319,12 +3314,30 @@ def handle_post(path: str, uid: int, body: dict, parts: list):
             if url:
                 # C03: sumber URL — server yang fetch (website/YouTube otomatis).
                 return {"result": _add_source_from_url(nid, uid, url, body.get("title") or "")}
+            rich_html = ""
+            rich_attachments = "[]"
+            if body.get("richHtml") is not None:
+                try:
+                    note_id = int(body.get("noteId") or 0)
+                    conn = db.get_conn()
+                    owned = conn.execute("SELECT 1 FROM notes WHERE id=? AND user_id=?", (note_id, uid)).fetchone()
+                    notebook_owned = conn.execute("SELECT 1 FROM learning_notebooks WHERE id=? AND user_id=?", (nid, uid)).fetchone()
+                    conn.close()
+                    if not owned or not notebook_owned:
+                        return {"result": {"ok": False, "msg": "rich_note_unavailable"}}
+                    from rich_note import clean_note_html
+                    rich_html, rich_attachments = clean_note_html(body.get("richHtml"), uid, note_id, db)
+                except ValueError as exc:
+                    return {"result": {"ok": False, "msg": str(exc)}}
+                except (TypeError, OSError, ImportError):
+                    return {"result": {"ok": False, "msg": "rich_note_invalid"}}
             result = db.add_learning_source(
                 nid, uid,
                 body.get("type") or "text",
                 body.get("title") or "Source",
                 body.get("path") or "",
                 body.get("content") or "",
+                rich_html=rich_html, rich_attachments=rich_attachments,
             )
             return {"result": result}
         if len(parts) >= 6 and parts[4] == "chat" and parts[5] == "clear":
@@ -4431,7 +4444,7 @@ def handle_post(path: str, uid: int, body: dict, parts: list):
 
     if path == "/api/guild/skill":
         # Parity GuildPage._skill → db.use_class_skill.
-        return {"result": db.use_class_skill(uid)}
+        return {"result": db.use_class_skill(uid, request_id=body.get("requestId"))}
 
     if path == "/api/guild/quick-heal":
         # Parity GuildPage._quick_heal → db.use_item('golden_apple').

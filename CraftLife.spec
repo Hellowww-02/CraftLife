@@ -2,6 +2,9 @@
 # Generated for P8; run: pyinstaller --noconfirm CraftLife.spec
 # Do not use --optimize 2 / --strip (google.generativeai docstring crash).
 from pathlib import Path
+import json
+import os
+import sys
 
 from PyInstaller.building.api import COLLECT, EXE, PYZ
 from PyInstaller.building.build_main import Analysis
@@ -12,7 +15,18 @@ ROOT = Path(SPECPATH).resolve()
 WEB_DIST = ROOT / "web" / "dist"
 ICONS = ROOT / "icons"
 
+# Bundling a configured cloud requires explicit opt-in; stale generated files
+# must not silently change the target project in a normal build.
 datas = []
+if os.environ.get("CRAFTLIFE_BUNDLE_PUBLIC_CLOUD") == "1":
+    sys.path.insert(0, str(ROOT))
+    from scripts.prepare_public_cloud import validate
+    PUBLIC_CONFIG = ROOT / ".release-public-cloud" / "public_cloud.json"
+    raw = json.loads(PUBLIC_CONFIG.read_text(encoding="utf-8"))
+    if set(raw) != {"url", "publishable_key"}:
+        raise ValueError("Public cloud config must contain only url and publishable_key")
+    validate(raw["url"], raw["publishable_key"])
+    datas.append((str(PUBLIC_CONFIG), "."))
 if WEB_DIST.is_dir():
     datas.append((str(WEB_DIST), "web/dist"))
 if ICONS.is_dir():
@@ -23,6 +37,8 @@ hiddenimports = [
     "api_server",
     "life_api",
     "studio_api",
+    "rich_note",
+    "agenda_scheduler",
     "web_shell",
     "cloud_api",
     "cloud_service",

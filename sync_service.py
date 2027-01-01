@@ -52,10 +52,15 @@ class CloudSyncService:
         return result
 
     def ensure_session(self, local_user_id: int) -> bool:
-        if self.cloud.authenticated:
-            linked = db.get_cloud_user_link(local_user_id)
-            return bool(linked and linked.get("cloud_user_id") == self.cloud.current_cloud_user_id)
-        return self.cloud.restore_session(local_user_id)
+        linked = db.get_cloud_user_link(local_user_id)
+        if not linked or linked.get("status") == "signed_out":
+            return False
+        expected = str(linked.get("cloud_user_id") or "")
+        if not expected:
+            return False
+        if not self.cloud.authenticated and not self.cloud.restore_session(local_user_id):
+            return False
+        return bool(self.cloud.authenticated and str(self.cloud.current_cloud_user_id or "") == expected)
 
     def start_realtime(self, local_user_id: int) -> bool:
         if not self.ensure_session(local_user_id):
@@ -191,11 +196,17 @@ class CloudSyncService:
             channel_b = {"available": False, "reason": phase3.get("error", "migration_not_applied")}
             if phase3.get("available"):
                 personal = self._pull_personal(local_user_id)
-                self._queue_personal_if_changed(local_user_id)
+                personal_paused = bool(personal.get("conflict") or personal.get("partsIncomplete"))
+                if not personal_paused:
+                    self._queue_personal_if_changed(local_user_id)
                 channel_a = self._sync_channel_a(local_user_id)
-                channel_b = self._sync_channel_b(local_user_id)
+                # Mutable rows must not silently override the user's pending choice.
+                channel_b = ({"available": False, "reason": "personal_conflict_pending"}
+                             if personal_paused else self._sync_channel_b(local_user_id))
+            else:
+                personal_paused = True
 
-            pushed = self._process_queue(local_user_id, force=force_retry)
+            pushed = self._process_queue(local_user_id, force=force_retry, pause_personal=personal_paused)
             pulled = self._pull_social(local_user_id)
             try:
                 wallet = self.cloud.wallet_balance() or {}
@@ -252,6 +263,28 @@ class CloudSyncService:
         finally:
             self._lock.release()
 
+    def settle_boss_rewards_before_spin(self, local_user_id: int) -> None:
+        """A server-authoritative spin must not overtake local boss claims."""
+        if not self._lock.acquire(timeout=15):
+            raise RuntimeError("boss_rewards_pending")
+        try:
+            if not self.ensure_session(local_user_id):
+                raise RuntimeError("boss_rewards_pending")
+            for job in db.get_unsettled_boss_reward_jobs(local_user_id):
+                try:
+                    payload = json.loads(job.get("payload") or "{}")
+                    result = self.cloud.claim_boss_reward_cloud(
+                        payload["boss_key"], int(payload.get("member_count") or 1),
+                        payload["idempotency_key"])
+                    if not isinstance(result, dict) or not result.get("ok"):
+                        raise RuntimeError("boss_claim_rejected")
+                    db.mark_sync_job_done(job["id"])
+                except Exception as exc:
+                    db.mark_sync_job_failed(job["id"], str(exc), int(job.get("retry_count") or 0) + 1)
+                    raise RuntimeError("boss_rewards_pending") from exc
+        finally:
+            self._lock.release()
+
     def _register_phase3_device(self, local_user_id: int) -> dict:
         device = db.get_or_create_cloud_device(local_user_id)
         try:
@@ -305,37 +338,25 @@ class CloudSyncService:
         return {"queued": True, "hash": local_hash, "parts": len(parts)}
 
     def _pull_personal(self, local_user_id: int) -> dict:
-        # CEK VERSI DULU, baru unduh.
-        #
-        # get_personal_snapshots() memakai .select("*") sehingga payload penuh
-        # ikut terkirim. Padahal get_personal_snapshot_versions() hanya meminta
-        # kolom metadata (id, document_key, revision, content_hash, ...) tanpa
-        # payload. Dulu dokumen tracker diunduh penuh setiap 60 detik hanya
-        # untuk sampai ke cabang "unchanged" di bawah.
-        #
-        # Aman karena revision dinaikkan server setiap tulis
-        # (`revision=revision+1`), jadi revision yang tidak naik berarti
-        # benar-benar tidak ada yang berubah. Dua keadaan sengaja TIDAK
-        # mengambil jalan pintas: belum pernah sync sama sekali (`not state`),
-        # dan konflik yang menunggu penyelesaian — keduanya tetap butuh payload.
+        # Metadata must come from current rows, not the archive of old versions.
+        # Multipart downloads are never skipped: a writer may have published
+        # data parts but not the manifest yet, even if its revision is unchanged.
         state = db.get_cloud_personal_sync_state(local_user_id)
-        if state and state.get("conflict_status") != "needs_resolution":
-            known_revision = int(state.get("remote_revision") or 0)
+        if state and state.get("conflict_status") not in ("needs_resolution", "keep_local_pending"):
             try:
-                # M11: generasi part memakai revisi manifest (part/000)
-                # sebagai penanda versi; dokumen tunggal lama tetap dibaca.
-                versions = self.cloud.get_personal_snapshot_versions(
-                    db.snapshot_part_key(0), limit=1)
-                if not versions:
-                    versions = self.cloud.get_personal_snapshot_versions("tracker_v1", limit=1)
+                metadata = self.cloud.get_personal_snapshot_metadata()
+                has_parts = any(str(r.get("document_key") or "").startswith(db.SNAPSHOT_PART_KEY_PREFIX)
+                                for r in metadata)
+                current = next((r for r in metadata if r.get("document_key") == "tracker_v1"), None)
+                if not has_parts and current is not None:
+                    current_revision = int(current.get("revision") or 0)
+                    known_revision = int(state.get("remote_revision") or 0)
+                    known_hash = state.get("remote_hash")
+                    if current_revision == known_revision and (not known_hash or current.get("content_hash") == known_hash):
+                        return {"available": True, "remote": True, "unchanged": True,
+                                "revision": current_revision, "skippedDownload": True}
             except Exception:
-                versions = None
-            latest = (versions or [None])[0]
-            if latest is not None:
-                remote_revision = int(latest.get("revision") or 0)
-                if remote_revision <= known_revision:
-                    return {"available": True, "remote": True, "unchanged": True,
-                            "revision": remote_revision, "skippedDownload": True}
+                pass  # A full fetch is the safe fallback.
         rows = self.cloud.get_personal_snapshots()
         # M11 (G5): utamakan dokumen part bila ada. Set part yang belum
         # lengkap (perangkat lain sedang mengunggah) berarti "belum ada
@@ -367,8 +388,22 @@ class CloudSyncService:
         local_snapshot = db.build_cloud_personal_snapshot(local_user_id)
         local_hash = db.cloud_personal_snapshot_hash(local_snapshot)
 
+        if state.get("conflict_status") == "keep_local_pending":
+            # The user's choice covers only the version they saw. A later
+            # edit on either side requires a fresh decision, not an auto-pull.
+            if (remote_revision != int(state.get("remote_revision") or 0)
+                    or remote_hash != state.get("remote_hash")
+                    or local_hash != state.get("last_local_hash")):
+                db.record_cloud_personal_conflict(local_user_id, remote, local_snapshot)
+                return {"available": True, "remote": True, "conflict": True,
+                        "revision": remote_revision}
+            return {"available": True, "remote": True, "resolutionPending": True,
+                    "revision": remote_revision}
+
         if state.get("conflict_status") == "needs_resolution":
-            if remote_revision > int(state.get("remote_revision") or 0):
+            if (remote_revision != int(state.get("remote_revision") or 0)
+                    or remote_hash != state.get("remote_hash")
+                    or local_hash != state.get("last_local_hash")):
                 db.record_cloud_personal_conflict(local_user_id, remote, local_snapshot)
             return {"available": True, "remote": True, "conflict": True,
                     "revision": remote_revision}
@@ -389,6 +424,15 @@ class CloudSyncService:
                     "revision": remote_revision}
 
         known_revision = int(state.get("remote_revision") or 0)
+        # A reset, restored server, or inconsistent metadata must not be
+        # treated as an unchanged document or silently applied.
+        known_hash = state.get("remote_hash")
+        if remote_revision < known_revision or (remote_revision == known_revision and known_hash and remote_hash != known_hash):
+            if local_hash == remote_hash:
+                db.record_cloud_personal_synced(local_user_id, remote, local_hash, "pull")
+                return {"available": True, "remote": True, "matched": True, "revision": remote_revision}
+            db.record_cloud_personal_conflict(local_user_id, remote, local_snapshot)
+            return {"available": True, "remote": True, "conflict": True, "revision": remote_revision}
         if remote_revision > known_revision:
             if local_hash == state.get("last_local_hash"):
                 applied = db.apply_cloud_personal_snapshot(local_user_id, remote_payload)
@@ -406,35 +450,70 @@ class CloudSyncService:
         return {"available": True, "remote": True, "unchanged": True,
                 "revision": remote_revision}
 
-    def resolve_personal_conflict_keep_local(self, local_user_id: int) -> dict:
+    def _validate_conflict_choice(self, local_user_id, expected_revision=None, expected_local_hash=None):
         if not self.ensure_session(local_user_id):
             return {"ok": False, "code": "auth_required"}
         state = db.get_cloud_personal_sync_state(local_user_id)
         if state.get("conflict_status") != "needs_resolution":
             return {"ok": False, "code": "no_conflict"}
-        phase3 = self._register_phase3_device(local_user_id)
-        if not phase3.get("available"):
-            return {"ok": False, "code": "phase3_unavailable", "error": phase3.get("error")}
-        db.mark_cloud_personal_resolution_pending(local_user_id)
-        self._queue_personal_if_changed(local_user_id, force=True)
+        seen_revision = int(state.get("remote_revision") or 0)
+        seen_hash = state.get("last_local_hash")
+        if expected_revision is not None:
+            try:
+                if int(expected_revision) != seen_revision:
+                    return {"ok": False, "code": "cloud_conflict_stale"}
+            except (TypeError, ValueError):
+                return {"ok": False, "code": "cloud_conflict_stale"}
+        if expected_local_hash is not None and expected_local_hash != seen_hash:
+            return {"ok": False, "code": "cloud_conflict_stale"}
+        try:
+            pulled = self._pull_personal(local_user_id)
+        except Exception:
+            return {"ok": False, "code": "cloud_conflict_recheck_failed"}
+        fresh = db.get_cloud_personal_sync_state(local_user_id)
+        if not pulled.get("conflict") or pulled.get("partsIncomplete"):
+            return {"ok": False, "code": "cloud_conflict_recheck_failed"}
+        if (int(fresh.get("remote_revision") or 0) != seen_revision
+                or fresh.get("last_local_hash") != seen_hash
+                or fresh.get("remote_hash") != state.get("remote_hash")):
+            return {"ok": False, "code": "cloud_conflict_stale"}
+        return {"ok": True, "state": fresh}
+
+    def resolve_personal_conflict_keep_local(self, local_user_id: int, expected_revision=None, expected_local_hash=None) -> dict:
+        if not self._lock.acquire(blocking=False):
+            return {"ok": False, "code": "already_running"}
+        try:
+            check = self._validate_conflict_choice(local_user_id, expected_revision, expected_local_hash)
+            if not check.get("ok"):
+                return check
+            phase3 = self._register_phase3_device(local_user_id)
+            if not phase3.get("available"):
+                return {"ok": False, "code": "phase3_unavailable", "error": phase3.get("error")}
+            db.mark_cloud_personal_resolution_pending(local_user_id)
+            self._queue_personal_if_changed(local_user_id, force=True)
+        finally:
+            self._lock.release()
         return self.sync_now(local_user_id)
 
-    def resolve_personal_conflict_use_cloud(self, local_user_id: int) -> dict:
-        if not self.ensure_session(local_user_id):
-            return {"ok": False, "code": "auth_required"}
-        state = db.get_cloud_personal_sync_state(local_user_id)
-        payload = state.get("remote_payload")
-        if state.get("conflict_status") != "needs_resolution" or not payload:
-            return {"ok": False, "code": "no_conflict"}
-        applied = db.apply_cloud_personal_snapshot(local_user_id, payload)
-        remote = {
-            "revision": int(state.get("remote_revision") or 0),
-            "content_hash": db.cloud_personal_snapshot_hash(payload),
-            "server_updated_at": state.get("remote_updated_at"),
-        }
-        db.record_cloud_personal_synced(local_user_id, remote, applied["local_hash"],
-                                        "pull", applied["local_backup"])
-        return {"ok": True, "applied": True, "revision": remote["revision"]}
+    def resolve_personal_conflict_use_cloud(self, local_user_id: int, expected_revision=None, expected_local_hash=None) -> dict:
+        if not self._lock.acquire(blocking=False):
+            return {"ok": False, "code": "already_running"}
+        try:
+            check = self._validate_conflict_choice(local_user_id, expected_revision, expected_local_hash)
+            if not check.get("ok"):
+                return check
+            state = check["state"]
+            payload = state.get("remote_payload")
+            if not payload:
+                return {"ok": False, "code": "no_conflict"}
+            applied = db.apply_cloud_personal_snapshot(local_user_id, payload)
+            remote = {"revision": int(state.get("remote_revision") or 0),
+                      "content_hash": db.cloud_personal_snapshot_hash(payload),
+                      "server_updated_at": state.get("remote_updated_at")}
+            db.record_cloud_personal_synced(local_user_id, remote, applied["local_hash"], "pull", applied["local_backup"])
+            return {"ok": True, "applied": True, "revision": remote["revision"]}
+        finally:
+            self._lock.release()
 
     def _sync_channel_a(self, local_user_id: int) -> dict:
         """M04a Kanal A: union-merge tabel append-only.
@@ -536,7 +615,7 @@ class CloudSyncService:
         return {"available": True, "pushed": pushed,
                 "deleted_remotely": deleted_remote, "errors": errors}
 
-    def _process_queue(self, local_user_id: int, force: bool = False) -> dict:
+    def _process_queue(self, local_user_id: int, force: bool = False, pause_personal: bool = False) -> dict:
         done = failed = conflicts = 0        # Untuk manual Sync Sekarang kita paksa retry walau masih dalam backoff,
         # agar error langsung terlihat (queue 33 tidak lagi \"nyangkut diam\").
         jobs = db.get_all_sync_jobs(local_user_id, 30) if force else db.get_pending_sync_jobs(local_user_id, 30)
@@ -546,6 +625,8 @@ class CloudSyncService:
         for job in jobs[:30]:
             try:
                 entity, operation = job["entity_type"], job["operation"]
+                if entity == "personal_snapshot" and (pause_personal or db.get_cloud_personal_sync_state(local_user_id).get("conflict_status") == "needs_resolution"):
+                    continue
                 if entity == "profile" and operation == "upsert":
                     self.cloud.upsert_profile_from_local(local_user_id)
                 elif entity == "profile_photo" and operation == "upload":
@@ -573,23 +654,8 @@ class CloudSyncService:
                         payload["document_key"], payload["base_revision"],
                         payload["content_hash"], payload["payload"], payload["device_id"])
                     if payload.get("part"):
-                        # M11: part punya revisi sendiri-sendiri. Konflik di
-                        # sini berarti basis kita basi (part sudah pernah
-                        # terunggah) — ambil revisi terbaru lalu coba sekali
-                        # lagi. Ini BUKAN konflik data pengguna.
-                        if isinstance(response, dict) and response.get("conflict"):
-                            versions = self.cloud.get_personal_snapshot_versions(
-                                payload["document_key"], limit=1) or []
-                            base = int((versions[0] if versions else {}).get("revision") or 0)
-                            # get_personal_snapshot_versions membaca tabel
-                            # versi; revisi berjalan ada di baris snapshot.
-                            rows = self.cloud.get_personal_snapshots() or []
-                            for row in rows:
-                                if row.get("document_key") == payload["document_key"]:
-                                    base = int(row.get("revision") or base)
-                            response = self.cloud.upsert_personal_snapshot(
-                                payload["document_key"], base,
-                                payload["content_hash"], payload["payload"], payload["device_id"])
+                        # A stale part can reflect another device's edits. Never
+                        # retry it against a newer revision without a choice.
                         if isinstance(response, dict) and response.get("conflict"):
                             raise RuntimeError("snapshot_part_conflict")
                         remaining = [j for j in db.get_pending_sync_jobs(local_user_id, 50)
@@ -681,10 +747,13 @@ class CloudSyncService:
                 elif entity == "boss_reward" and operation == "claim":
                     payload = json.loads(job.get("payload") or "{}")
                     try:
-                        self.cloud.claim_boss_reward_cloud(payload["boss_key"], int(payload.get("member_count") or 1), payload["idempotency_key"])
-                    except Exception as exc:
-                        if "unknown_boss" not in str(exc).lower():
-                            raise
+                        result = self.cloud.claim_boss_reward_cloud(payload["boss_key"], int(payload.get("member_count") or 1), payload["idempotency_key"])
+                        if not isinstance(result, dict) or not result.get("ok"):
+                            raise RuntimeError("boss_claim_rejected")
+                    except Exception:
+                        # Unknown bosses must remain visible for retry/repair;
+                        # marking them done silently loses the pending credit.
+                        raise
                 elif entity == "couple_end" and operation == "end":
                     payload = json.loads(job.get("payload") or "{}")
                     try:

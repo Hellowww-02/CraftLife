@@ -1,5 +1,41 @@
 """CraftLife — auto-updater (Supabase atau GitHub Releases).
 
+D12 (2.0.1 release candidate): version anchors aligned; the maintainer reports
+Windows no-.env cloud build works. Rebuild final candidate and verify artifacts;
+cloud authorization, full sync and legacy-upgrade verification remain pending.
+D11b (2026-12-02, implementation): optional public cloud release config;
+public project values prepared locally; Windows and cloud workflows unverified.
+D11 (2026-12-02, implementation; maintainer confirmation pending): safe
+optional environment template and desktop/server configuration guidance.
+D10 (2026-12-02, implementation; maintainer confirmation pending): desktop Guild
+layout, keyboard dialogs, feedback and live language switching. Native Windows
+and comprehensive contrast/accessibility checks remain unverified.
+D09 (2026-12-02, desktop implementation; maintainer acceptance pending): local
+class boss skills and serialized skill/reward state; cross-platform sync deferred.
+Local boss-kill awards share the boss transaction. Full details and verification
+boundaries are recorded in Update_Roadmap/D09_SKILLS_PLAN.md.
+D06 (2026-12-02, implementation; Windows acceptance pending): local calendar
+agenda, opt-in Windows task for agenda and standalone reminders, and registered
+notification identity for source and packaged desktop. Delivery is not yet verified
+on a real Windows system.
+D05 (2026-12-02, maintainer confirmed): source-aware active buffs with
+localized display precision.
+D04 spin follow-up (2026-12-02): desktop spin uses local gold; spin results
+and pity remain local and do not sync across devices.
+D04 follow-up (2026-12-02): send pending boss credits before cloud pet spin;
+wait for realtime join acknowledgement, with live cloud verification pending.
+D04 (2026-12-02, limited handoff): session restoration and realtime received
+safeguards; multipart snapshots, conflict choices and account races remain open.
+D03 (2026-12-02, implemented): avoid repeated Guild reward prompts, preserve
+manual claims and atomically commit local boss rewards.
+D02 (2026-12-02, implemented): Notes-to-Learning retains sanitized rich text,
+independent attachments and separate AI text; see roadmap for limits and verification.
+D01 (2026-12-02, in progress): security-question recovery changes are under
+verification; APP_VERSION targets 2.0.1, pending final release verification.
+D08 in progress: desktop-local talent ledger, tiered point costs and confirmed
+class reset; cross-device talent sync is deferred. Full database backup is
+required before migration; native Qt and packaged Windows remain unverified.
+
 Alur operator (publish rilis):
   SUMBER = "supabase":
     1. Build versi baru (PyInstaller --onedir).
@@ -418,7 +454,7 @@ from pathlib import Path
 #   yang memakai operator // khas Python di SQL Postgres; diganti div()
 #   dengan semantik identik. Ketahuan dari supabase db lint --linked di
 #   mesin pengguna; migrasi lama tidak disunting. +2 tes (529 -> 531).
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 CHANNEL = "stable"
 USER_AGENT = "CraftLifeDesktop-Updater/1.0"
 

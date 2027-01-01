@@ -40,6 +40,7 @@ import threading
 import time
 import traceback
 import uuid
+import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -1635,6 +1636,15 @@ def init_db():
 
     c.execute("CREATE INDEX IF NOT EXISTS idx_reminders_user_datetime ON reminders(user_id, reminder_datetime)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_reminders_active ON reminders(user_id, is_active, triggered)")
+    # Local, short-lived delivery leases coordinate UI and background worker.
+    c.execute("""CREATE TABLE IF NOT EXISTS reminder_delivery_leases(
+        user_id INTEGER NOT NULL,
+        reminder_id INTEGER NOT NULL,
+        occurrence TEXT NOT NULL,
+        token TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        PRIMARY KEY(user_id, reminder_id)
+    )""")
 
     # ========== CALENDAR NOTES ==========
     c.execute("""CREATE TABLE IF NOT EXISTS calendar_notes(
@@ -1647,6 +1657,26 @@ def init_db():
         FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
         UNIQUE(user_id, note_date)
     )""")
+
+    # D06: independent local agenda, never a replacement for daily text notes.
+    # Not included in tracker_v1 until older-client compatibility is designed.
+    c.execute("""CREATE TABLE IF NOT EXISTS calendar_agenda_items(
+        id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        agenda_date TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0, 1)),
+        local_time TEXT,
+        created_at TEXT NOT NULL DEFAULT(datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT(datetime('now')),
+        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )""")
+    _safe_alter(c, "calendar_agenda_items", "reminder_enabled", "INTEGER NOT NULL DEFAULT 0")
+    _safe_alter(c, "calendar_agenda_items", "reminder_delivered_at", "TEXT")
+    _safe_alter(c, "calendar_agenda_items", "reminder_error", "TEXT")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_calendar_agenda_user_date "
+              "ON calendar_agenda_items(user_id, agenda_date, local_time, id)")
 
     c.execute("""CREATE TABLE IF NOT EXISTS playlists(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1710,6 +1740,8 @@ def init_db():
               "ON learning_sources(notebook_id, user_id)")
     # C03: ringkasan panduan per sumber (dibangkitkan malas + disimpan).
     _safe_alter(c, "learning_sources", "summary", "TEXT DEFAULT ''")
+    _safe_alter(c, "learning_sources", "rich_html", "TEXT DEFAULT ''")
+    _safe_alter(c, "learning_sources", "rich_attachments", "TEXT DEFAULT '[]'")
     c.execute("""CREATE TABLE IF NOT EXISTS learning_audio(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         notebook_id INTEGER NOT NULL,
@@ -2019,6 +2051,31 @@ def init_db():
     _safe_alter(c, "users", "high_contrast", "INTEGER DEFAULT 0")
     _safe_alter(c, "users", "onboarding_done", "INTEGER DEFAULT 0")
     _safe_alter(c, "users", "talent_points_spent", "INTEGER DEFAULT 0")
+    # D08 local ledger: preserve legacy earned/spent; never award the same
+    # five-level milestone twice, even after level loss or rebirth.
+    c.execute("""CREATE TABLE IF NOT EXISTS d09_skill_receipts(
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL, message_key TEXT NOT NULL,
+        created_at TEXT DEFAULT(datetime('now')),
+        PRIMARY KEY(user_id, request_id)
+    )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS talent_progress(
+        user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        high_milestone INTEGER NOT NULL DEFAULT 0,
+        earned INTEGER NOT NULL DEFAULT 0
+    )""")
+    c.execute("""INSERT OR IGNORE INTO talent_progress(user_id,high_milestone,earned)
+        SELECT id, max(0, coalesce(level,1)/5), max(0, coalesce(level,1)/5) FROM users""")
+    c.execute("""CREATE TRIGGER IF NOT EXISTS d08_talent_user_insert AFTER INSERT ON users BEGIN
+        INSERT OR IGNORE INTO talent_progress(user_id,high_milestone,earned)
+        VALUES(NEW.id,max(0,coalesce(NEW.level,1)/5),max(0,coalesce(NEW.level,1)/5)); END""")
+    c.execute("""CREATE TRIGGER IF NOT EXISTS d08_talent_level_update AFTER UPDATE OF level ON users BEGIN
+        INSERT OR IGNORE INTO talent_progress(user_id,high_milestone,earned)
+        VALUES(NEW.id,max(0,coalesce(OLD.level,1)/5),max(0,coalesce(OLD.level,1)/5));
+        UPDATE talent_progress SET
+            earned=earned+max(0, coalesce(NEW.level,1)/5-high_milestone),
+            high_milestone=max(high_milestone, coalesce(NEW.level,1)/5)
+        WHERE user_id=NEW.id; END""")
     # M09b: jumlah member saat reward boss dibuat — server menghitung ulang
     # reward dari katalog dibagi angka ini. Baris lama default 1.
     _safe_alter(c, "boss_rewards", "member_count", "INTEGER DEFAULT 1")
@@ -2440,6 +2497,20 @@ def init_db():
     conn.close()
     log.info(f"Ready: {DB_PATH}")
 
+    # Refresh derived fields for pre-existing users of rebalanced D08 nodes.
+    # Keys and unlock rows stay untouched; this is safe to repeat at startup.
+    for row in c.execute("SELECT DISTINCT user_id FROM user_talents WHERE talent_key IN ('mage_t3_hex','healer_t3_holy','rogue_t3_assassin')").fetchall():
+        try:
+            recalculate_all_buffs(row["user_id"])
+        except Exception as exc:
+            log.warning("D08 talent buff refresh failed for user %s: %s", row["user_id"], exc)
+
+    for row in c.execute("SELECT id FROM users WHERE avatar_class IN ('healer','rogue') AND COALESCE(is_locked,0)=0").fetchall():
+        try:
+            update_class_passive_buffs(row["id"])
+        except Exception as exc:
+            log.warning("D09 passive refresh failed for user %s: %s", row["id"], exc)
+
     # ── Migrasi SATU KALI (ditandai PRAGMA user_version=1) ──
     # 1) migrate_sort_order: backfill sort_order hanya SEKALI — bukan tiap
     #    startup! (Dulu dipanggil setiap init sehingga urutan manual hasil
@@ -2558,7 +2629,7 @@ EXPORT_TABLES = [
 SYNC_TABLES = tuple(EXPORT_TABLES) + ("debt_notes",)
 
 # ========== EKSPOR ==========
-def export_tracker_data(user_id, allow_admin=False):
+def export_tracker_data(user_id, allow_admin=False, include_local_agenda=True):
     conn = get_conn()
     # Cek admin. Larangan ini menjaga vektor curang: admin mengekspor lalu
     # mengimpor kembali data tracker untuk memanipulasi statistik. Sebuah
@@ -2616,7 +2687,10 @@ def export_tracker_data(user_id, allow_admin=False):
             row.pop('user_id', None)
         
         data["tables"][table] = list_rows
-    
+
+    if include_local_agenda:
+        rows = conn.execute("SELECT id,agenda_date,title,description,completed,local_time,reminder_enabled,reminder_delivered_at,created_at,updated_at FROM calendar_agenda_items WHERE user_id=?", (user_id,)).fetchall()
+        data["local_calendar_agenda"] = [dict(row) for row in rows]
     conn.close()
     return data
 
@@ -3013,6 +3087,33 @@ def import_tracker_data(user_id, data, preserve_progress=False):
                     list(insert_row.values())
                 )
         
+        # The optional local-only backup section is absent from old exports and cloud snapshots.
+        # Absence must preserve local agenda rather than treating it as an empty collection.
+        if 'local_calendar_agenda' in data:
+            rows = data['local_calendar_agenda']
+            if not isinstance(rows, list) or len(rows) > 100000:
+                raise ValueError('invalid_agenda_backup')
+            conn.execute("DELETE FROM calendar_agenda_items WHERE user_id=?", (user_id,))
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise ValueError('invalid_agenda_backup')
+                item_id = str(uuid.UUID(str(row.get('id'))))
+                _validate_agenda_date(row.get('agenda_date'))
+                title, description, local_time = row.get('title'), row.get('description', ''), row.get('local_time')
+                if not isinstance(title, str) or not title.strip() or len(title)>200 or not isinstance(description,str) or len(description)>10000:
+                    raise ValueError('invalid_agenda_backup')
+                if local_time is not None and (not isinstance(local_time,str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", local_time)):
+                    raise ValueError('invalid_agenda_backup')
+                completed, reminder = row.get('completed', 0), row.get('reminder_enabled', 0)
+                if completed not in (0,1) or reminder not in (0,1) or (reminder and not local_time):
+                    raise ValueError('invalid_agenda_backup')
+                if conn.execute("SELECT 1 FROM calendar_agenda_items WHERE id=?", (item_id,)).fetchone():
+                    item_id = str(uuid.uuid4())
+                delivered = row.get('reminder_delivered_at')
+                if delivered is not None and (not isinstance(delivered,str) or len(delivered)>32):
+                    raise ValueError('invalid_agenda_backup')
+                conn.execute("""INSERT INTO calendar_agenda_items(id,user_id,agenda_date,title,description,completed,local_time,reminder_enabled,reminder_delivered_at)
+                    VALUES(?,?,?,?,?,?,?,?,?)""", (item_id,user_id,row['agenda_date'],title,description,completed,local_time,reminder,delivered))
         conn.commit()
     
     except Exception as e:
@@ -3261,6 +3362,12 @@ def register_user(username, password, display_name="", bio="", avatar_class="war
         conn.commit()
         user_id = conn.execute("SELECT id FROM users WHERE username=?", (username.lower().strip(),)).fetchone()
         uid = user_id["id"] if user_id else None
+        if uid:
+            try:
+                update_class_passive_buffs(uid)
+                apply_hp_multiplier(uid)
+            except Exception as exc:
+                log.warning("Could not initialize class passive for user %s: %s", uid, exc)
         msg = tr_db(user_id=uid, key="db_register_success") if uid else "Registrasi berhasil!"
         return {"ok": True, "msg": msg}
     except sqlite3.IntegrityError:
@@ -3464,6 +3571,8 @@ def recalculate_all_buffs(user_id):
             class_buffs = json.loads(class_row["class_passive_buffs"])
         xp_pct += class_buffs.get("xp_multiplier", 1.0) - 1.0
         gold_pct += class_buffs.get("gold_multiplier", 1.0) - 1.0
+        dmg += class_buffs.get("boss_dmg", 0)
+        reduc += class_buffs.get("hp_reduc", 0)
 
         # Talent tree (node pasif yang di-unlock user)
         try:
@@ -3524,83 +3633,85 @@ def recalculate_all_buffs(user_id):
 
 @retry_on_lock
 def gain_xp_gold(user_id, xp_base, gold_base, skip_achievements=False):
-    u = get_user(user_id)
-    if is_account_locked(user_id):
-        return {"ok": False, "msg": tr_db(user_id=user_id, key="db_account_locked_msg")}
-    if not u:
-        return {"ok": False, "msg": tr_db(user_id=user_id, key="db_user_not_found"), "leveled_up": False}
-    
-    buffs = get_skill_buffs(user_id)
-    
-    # Hitung XP multiplier dari skill
-    skill_xp_mult = buffs.get("xp_multiplier", 1.0)
-    if buffs.get("xp_remaining", 0) > 0:
-        buffs["xp_remaining"] -= 1
-        if buffs["xp_remaining"] == 0:
-            buffs.pop("xp_multiplier", None)
-            buffs.pop("xp_remaining", None)
-        set_skill_buffs(user_id, buffs)
-    else:
-        skill_xp_mult = 1.0
-    
-    # Hitung Gold multiplier dari skill (Archer)
-    skill_gold_mult = buffs.get("gold_multiplier", 1.0)
-    if buffs.get("gold_remaining", 0) > 0:
-        buffs["gold_remaining"] -= 1
-        if buffs["gold_remaining"] == 0:
-            buffs.pop("gold_multiplier", None)
-            buffs.pop("gold_remaining", None)
-        set_skill_buffs(user_id, buffs)
-    else:
-        skill_gold_mult = 1.0
-    
-    # Hitung multiplier dasar
-    total_xp_mult = u.get("xp_multiplier", 1.0) * skill_xp_mult
-    total_gold_mult = u.get("gold_multiplier", 1.0) * skill_gold_mult
-
-    # Jika admin, kalikan 5
-    if u.get("is_admin", 0):
-        total_xp_mult *= 5
-        total_gold_mult *= 5
-
-    xp = int(xp_base * total_xp_mult)
-    # Gold SELALU integer — multiplier (pet/skill/admin) bisa menghasilkan
-    # pecahan; tanpa round, kolom gold menyimpan float dan tampil "1234.56".
-    gold = int(round(gold_base * total_gold_mult))
-    new_xp   = u["xp"] + xp
-    new_gold = u["gold"] + gold
-    new_lvl  = u["level"]
-    leveled  = False
-    needed   = new_lvl * 150
-    while new_xp >= needed:
-        new_xp -= needed
-        new_lvl += 1
-        leveled = True
-        mhp = 50 + (new_lvl - 1) * 10
-        mmp = 30 + (new_lvl - 1) * 5
-        class_buffs = get_class_passive_buffs(user_id)
-        hp_mult = class_buffs.get("hp_multiplier", 1.0)
-        mhp = int(mhp * hp_mult)
-        mp_bonus = u.get("mp_bonus", 0)
-        mmp += mp_bonus
-        # BUGFIX: level harus ikut ditulis SEKARANG — jika tidak, apply_hp_multiplier
-        # membaca level lama dari DB dan menimpa max_hp yang baru saja diset.
-        update_user(user_id, level=new_lvl, max_hp=mhp, hp=mhp, max_mp=mmp, mp=mmp)
-        add_notification(user_id, tr_db(user_id=user_id, key="db_level_up", lvl=new_lvl), "levelup")
-        apply_hp_multiplier(user_id)
-        needed = new_lvl * 150
+    # Serialize reward balances and skill consumption with casts, pets and boss turns.
+    nested = isinstance(getattr(_db_conn_local, 'conn', None), _RewardTransactionConnection)
+    conn = get_conn() if nested else sqlite3.connect(DB_PATH, timeout=60.0)
+    if not nested:
+        conn.row_factory = sqlite3.Row
+    try:
+        if not nested:
+            conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        if not row:
+            conn.rollback()
+            return {"ok": False, "msg": tr_db(user_id=user_id, key="db_user_not_found"), "leveled_up": False}
+        u = dict(row)
+        if u['is_locked']:
+            conn.rollback()
+            return {"ok": False, "msg": tr_db(user_id=user_id, key="db_account_locked_msg")}
+        buffs = json.loads(u['skill_buff_data'] or '{}')
+        if not isinstance(buffs, dict):
+            raise ValueError('invalid skill buff state')
+        multipliers = []
+        for kind in ('xp', 'gold'):
+            remaining = kind + '_remaining'
+            multiplier = kind + '_multiplier'
+            if buffs.get(remaining, 0) > 0:
+                multipliers.append(buffs.get(multiplier, 1.0))
+                buffs[remaining] -= 1
+                if buffs[remaining] == 0:
+                    buffs.pop(remaining, None)
+                    buffs.pop(multiplier, None)
+                    if buffs.get('d09_nonboss_origin') == ('mage' if kind == 'xp' else 'archer'):
+                        buffs.pop('d09_nonboss_origin', None)
+            else:
+                multipliers.append(1.0)
+        admin_mult = 5 if u.get('is_admin') else 1
+        xp = int(xp_base * u.get('xp_multiplier', 1.0) * multipliers[0] * admin_mult)
+        gold = int(round(gold_base * u.get('gold_multiplier', 1.0) * multipliers[1] * admin_mult))
+        new_xp, new_lvl = u['xp'] + xp, u['level']
+        level_events = []
+        while new_xp >= new_lvl * 150:
+            new_xp -= new_lvl * 150
+            new_lvl += 1
+            level_events.append(new_lvl)
+        leveled = bool(level_events)
+        if leveled:
+            passive = json.loads(u.get('class_passive_buffs') or '{}')
+            mhp = int((50 + (new_lvl - 1) * 10) * passive.get('hp_multiplier', 1.0))
+            mmp = 30 + (new_lvl - 1) * 5 + (u.get('mp_bonus') or 0)
+        else:
+            mhp, mmp = u['max_hp'], u['max_mp']
+        conn.execute("""UPDATE users SET xp=?, level=?, gold=gold+?,
+            total_xp_earned=COALESCE(total_xp_earned,0)+?,
+            total_gold_earned=COALESCE(total_gold_earned,0)+?,
+            max_hp=?,hp=?,max_mp=?,mp=?,skill_buff_data=? WHERE id=?""",
+            (new_xp,new_lvl,gold,xp,gold,mhp,mhp if leveled else u['hp'],
+             mmp,mmp if leveled else u['mp'],json.dumps(buffs),user_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    # Secondary notifications/achievements are best effort after the atomic reward.
+    # A post-commit failure must never cause the retry decorator to award twice.
+    def _post_reward(fn, *args):
+        try:
+            fn(*args)
+        except Exception as exc:
+            if nested:
+                raise
+            log.warning("Post-reward side effect failed for %s: %s", user_id, exc)
+    for lvl in level_events:
+        _post_reward(add_notification, user_id, tr_db(user_id=user_id, key='db_level_up', lvl=lvl), 'levelup')
     if leveled and not skip_achievements:
-        check_achievements(user_id, "level_reach", new_lvl)
-    update_user(user_id,
-                xp=new_xp, level=new_lvl, gold=new_gold,
-                total_xp_earned=u.get("total_xp_earned", 0) + xp,
-                total_gold_earned=u.get("total_gold_earned", 0.0) + gold)
+        _post_reward(check_achievements, user_id, 'level_reach', new_lvl)
     if not skip_achievements:
-        check_achievements(user_id, "total_gold", u.get("total_gold_earned", 0) + gold) 
-    log_activity(user_id, "reward", tr_db(user_id=user_id, key="log_reward", xp=xp, gold=gold), xp, gold)
-    u2 = get_user(user_id)
-    if u2.get("guild_id"):
-        add_guild_exp(u2["guild_id"], xp_base // 5) 
+        _post_reward(check_achievements, user_id, 'total_gold', (u.get('total_gold_earned') or 0) + gold)
+    _post_reward(log_activity, user_id, 'reward', tr_db(user_id=user_id, key='log_reward', xp=xp, gold=gold), xp, gold)
+    if u.get('guild_id'):
+        _post_reward(add_guild_exp, u['guild_id'], xp_base // 5)
     return {"ok": True, "leveled_up": leveled, "new_level": new_lvl,
             "new_xp": new_xp, "xp_gained": xp, "gold_gained": gold}
 
@@ -3702,12 +3813,25 @@ def penalize_xp(user_id):
     return {"xp_lost": xp_lost, "new_level": new_level, "new_xp": new_xp}
 
 def restore_mp(user_id, amount=5):
-    u = get_user(user_id)
-    cap = u["max_mp"] + u.get("mp_bonus", 0)
-    update_user(user_id, mp=min(cap, u["mp"] + amount))
+    # max_mp already includes mp_bonus in recalculate_all_buffs.
+    # Perform the increment and cap in one SQL statement to avoid lost updates.
+    conn = get_conn()
+    conn.execute("UPDATE users SET mp=min(max_mp, mp+?) WHERE id=?", (amount, user_id))
+    conn.commit()
+    conn.close()
 
 
 # ── Class Skills ──────────────────────────────────────────────────────────────
+
+# D09: desktop boss skill effects; one eligible hit, expire after 24 hours.
+D09_BOSS_EFFECTS = {
+    "warrior": {"kind": "defense", "percent": 50},
+    "mage": {"kind": "attack", "percent": 20},
+    "archer": {"kind": "attack", "percent": 15},
+    "healer": {"kind": "defense", "percent": 15},
+    "rogue": {"kind": "attack", "percent": 25},
+}
+D09_BOSS_EFFECT_SECONDS = 24 * 60 * 60
 
 CLASS_SKILLS = {
     "warrior": {"name": "Shield Bash",  "icon": "🛡️",
@@ -3715,47 +3839,92 @@ CLASS_SKILLS = {
                 "desc": "Kurangi 50% damage dari boss satu kali"},
     "mage":    {"name": "Arcane Surge", "icon": "✨",
                 "mp_cost": 15,
-                "desc": "+30% XP untuk 3 habit berikutnya"},
+                "desc": "+30% XP untuk 3 reward berikutnya"},
     "archer":  {"name": "Gold Shot",    "icon": "🏹",
                 "mp_cost": 10,
-                "desc": "+50% Gold dari habit berikutnya"},
+                "desc": "+50% Gold dari reward berikutnya"},
     "healer":  {"name": "Regenerate",   "icon": "💚",
                 "mp_cost": 20,
-                "desc": "Pulihkan 20 HP sekarang juga"},
+                "desc": "Pulihkan hingga 30 HP sekarang juga"},
     "rogue":   {"name": "Shadow Step",  "icon": "🗡️",
                 "mp_cost": 15,
                 "desc": "+1 streak untuk daily berikutnya"},
 }
 
 
-def use_class_skill(user_id):
-    u = get_user(user_id)
-    if is_account_locked(user_id):
-        return {"ok": False, "msg": tr_db(user_id=user_id, key="db_account_locked_msg")}
-    cls = u.get("avatar_class", "warrior")
-    skill = CLASS_SKILLS.get(cls, {})
-    cost = skill.get("mp_cost", 10)
-    
-    # Admin: gratis, tanpa cek MP
-    if u.get("is_admin", 0):
-        cost = 0
-    elif u["mp"] < cost:
-        return {"ok": False, "msg": tr_db(user_id=user_id, key="db_mp_insufficient", cost=cost, mp=u['mp'])}
-    
-    # Kurangi MP (hanya jika bukan admin atau admin dengan cost 0)
-    update_user(user_id, mp=u["mp"] - cost)
-    
-    # Handle skill Healer
-    if cls == "healer":
-        new_hp = min(u["max_hp"], u["hp"] + 30)
-        update_user(user_id, hp=new_hp)
-        return {"ok": True, "msg": tr_db(user_id=user_id, key="db_heal_regenerate")}
-    
-    # Skill lain
-    result = apply_skill_effect(user_id, cls)
-    if result["ok"]:
-        add_notification(user_id, result["msg"], "info")
-    return result
+for _hero, _def in CLASS_SKILLS.items():
+    from translations import get_text as _skill_translation
+    _def["desc_id"] = _skill_translation("d09_skill_" + _hero, "id")
+    _def["desc_en"] = _skill_translation("d09_skill_" + _hero, "en")
+    _def["boss_effect"] = dict(D09_BOSS_EFFECTS[_hero])
+    _def["boss_duration_seconds"] = D09_BOSS_EFFECT_SECONDS
+
+
+@retry_on_lock
+def use_class_skill(user_id, request_id=None):
+    """Atomically cast; a supplied request id is replay-safe per user."""
+    if request_id is not None and (not isinstance(request_id, str) or not request_id or len(request_id) > 128):
+        return {"ok": False, "msg": tr_db(user_id=user_id, key="d09_invalid_request")}
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.row_factory = sqlite3.Row
+    message_key = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        u = conn.execute("SELECT avatar_class,mp,hp,max_hp,is_admin,is_locked,skill_buff_data FROM users WHERE id=?", (user_id,)).fetchone()
+        if not u:
+            conn.rollback()
+            return {"ok": False, "msg": tr_db(user_id=user_id, key="db_user_not_found")}
+        if request_id:
+            receipt = conn.execute("SELECT message_key FROM d09_skill_receipts WHERE user_id=? AND request_id=?", (user_id,request_id)).fetchone()
+            if receipt:
+                conn.rollback()
+                return {"ok": True, "replay": True, "msg": tr_db(user_id=user_id, key=receipt['message_key'])}
+        if u['is_locked']:
+            conn.rollback()
+            return {"ok": False, "msg": tr_db(user_id=user_id, key="db_account_locked_msg")}
+        cls = u['avatar_class'] or 'warrior'
+        skill = CLASS_SKILLS.get(cls)
+        if not skill:
+            conn.rollback()
+            return {"ok": False, "msg": tr_db(user_id=user_id, key="db_skill_unknown")}
+        cost = 0 if u['is_admin'] else skill['mp_cost']
+        if u['mp'] < cost:
+            conn.rollback()
+            return {"ok": False, "msg": tr_db(user_id=user_id, key="db_mp_insufficient", cost=cost, mp=u['mp'])}
+        buffs = json.loads(u['skill_buff_data'] or '{}')
+        if not isinstance(buffs, dict):
+            raise ValueError('invalid skill buff state')
+        # Legacy non-boss effects remain unchanged; the boss component is
+        # independent and replaces (never stacks with) a previous class cast.
+        buffs['d09_boss'] = {'class': cls, **D09_BOSS_EFFECTS[cls],
+                             'expires': int(time.time()) + D09_BOSS_EFFECT_SECONDS}
+        hp = u['hp']
+        if cls in ('mage', 'archer', 'rogue'):
+            buffs['d09_nonboss_origin'] = cls
+        if cls == 'healer':
+            hp = min(u['max_hp'], hp + 30); message_key = 'db_heal_regenerate'
+        elif cls == 'warrior':
+            buffs['shield_active'] = True; message_key = 'db_skill_shield'
+        elif cls == 'mage':
+            buffs['xp_multiplier'] = 1.3; buffs['xp_remaining'] = 3; message_key = 'db_skill_arcane'
+        elif cls == 'archer':
+            buffs['gold_multiplier'] = 1.5; buffs['gold_remaining'] = 1; message_key = 'db_skill_gold_shot'
+        elif cls == 'rogue':
+            buffs['double_streak'] = 1; message_key = 'db_skill_shadow'
+        conn.execute("UPDATE users SET mp=?,hp=?,skill_buff_data=? WHERE id=?", (u['mp']-cost,hp,json.dumps(buffs),user_id))
+        if request_id:
+            conn.execute("INSERT INTO d09_skill_receipts(user_id,request_id,message_key) VALUES(?,?,?)", (user_id,request_id,message_key))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    msg = tr_db(user_id=user_id, key=message_key)
+    if message_key != 'db_heal_regenerate':
+        try: add_notification(user_id, msg, 'info')
+        except Exception as exc: log.warning("Class skill committed but notification failed: %s", exc)
+    return {"ok": True, "msg": msg}
 
 def get_skill_buffs(user_id):
     """Ambil data buff skill user dari database (JSON)"""
@@ -3807,36 +3976,40 @@ def update_class_passive_buffs(user_id):
         buffs = {"xp_multiplier": 1.08}                  # +8% XP (dari 15%)
     elif cls == "archer":
         buffs = {"gold_multiplier": 1.06}                # +6% Gold (dari 10%)
+    elif cls == "healer":
+        buffs = {"hp_reduc": 2}
     elif cls == "rogue":
-        buffs = {"streak_bonus": 1}                      # +1 streak awal untuk daily/habit
-    # Healer tidak punya buff pasif (sudah punya skill penyembuhan)
+        buffs = {"boss_dmg": 3}
     set_class_passive_buffs(user_id, buffs)
     recalculate_all_buffs(user_id)
 
 def apply_skill_effect(user_id, skill_name):
-    if is_account_locked(user_id):
-        return {"ok": False, "msg": tr_db(user_id=user_id, key="db_account_locked_msg")}
-    """Terapkan efek skill ke user (simpan state)"""
-    buffs = get_skill_buffs(user_id)
-    if skill_name == "warrior":
-        buffs["shield_active"] = True
-        msg = tr_db(user_id=user_id, key="db_skill_shield")
-    elif skill_name == "mage":
-        buffs["xp_multiplier"] = 1.3
-        buffs["xp_remaining"] = 3
-        msg = tr_db(user_id=user_id, key="db_skill_arcane")
-    elif skill_name == "archer":
-        buffs["gold_multiplier"] = 1.5
-        buffs["gold_remaining"] = 1
-        msg = tr_db(user_id=user_id, key="db_skill_gold_shot")
-    elif skill_name == "rogue":
-        buffs["double_streak"] = 1
-        msg = tr_db(user_id=user_id, key="db_skill_shadow")
-    else:
+    """Legacy effect helper; mutate only its own keys under a SQLite lock."""
+    effects = {
+        'warrior': ({'shield_active': True}, 'db_skill_shield'),
+        'mage': ({'xp_multiplier': 1.3, 'xp_remaining': 3}, 'db_skill_arcane'),
+        'archer': ({'gold_multiplier': 1.5, 'gold_remaining': 1}, 'db_skill_gold_shot'),
+        'rogue': ({'double_streak': 1}, 'db_skill_shadow'),
+    }
+    if skill_name not in effects:
         return {"ok": False, "msg": tr_db(user_id=user_id, key="db_skill_unknown")}
-    
-    set_skill_buffs(user_id, buffs)
-    return {"ok": True, "msg": msg}
+    conn = sqlite3.connect(DB_PATH, timeout=60.0); conn.row_factory = sqlite3.Row
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute('SELECT is_locked,skill_buff_data FROM users WHERE id=?',(user_id,)).fetchone()
+        if not row or row['is_locked']:
+            conn.rollback()
+            return {"ok": False, "msg": tr_db(user_id=user_id, key="db_account_locked_msg")}
+        buffs = json.loads(row['skill_buff_data'] or '{}')
+        if not isinstance(buffs, dict): raise ValueError('invalid skill buff state')
+        buffs.update(effects[skill_name][0])
+        conn.execute('UPDATE users SET skill_buff_data=? WHERE id=?',(json.dumps(buffs),user_id))
+        conn.commit()
+    except Exception:
+        conn.rollback(); raise
+    finally:
+        conn.close()
+    return {"ok": True, "msg": tr_db(user_id=user_id, key=effects[skill_name][1])}
 
 # ── Habits ────────────────────────────────────────────────────────────────────
 
@@ -4059,40 +4232,48 @@ def update_daily(daily_id, user_id, **kwargs):
 @retry_on_lock
 def complete_daily(user_id, daily_id):
     conn = get_conn()
-    if is_account_locked(user_id):
-        return {"ok": False, "msg": tr_db(user_id=user_id, key="db_account_locked_msg")}
+    if conn.in_transaction:
+        return {"ok": False, "msg": "Daily transaction already in progress"}
+    original = _db_conn_local.conn
+    proxy = _RewardTransactionConnection(conn)
     try:
-        d = conn.execute("SELECT * FROM dailies WHERE id=? AND user_id=?", (daily_id, user_id)).fetchone()
-        if not d or d["done_today"]:
+        conn.execute("BEGIN IMMEDIATE")
+        _db_conn_local.conn = proxy
+        user = conn.execute("SELECT is_locked,skill_buff_data FROM users WHERE id=?", (user_id,)).fetchone()
+        if not user or user['is_locked']:
+            conn.rollback()
+            return {"ok": False, "msg": tr_db(user_id=user_id, key="db_account_locked_msg")}
+        row = conn.execute("SELECT * FROM dailies WHERE id=? AND user_id=?", (daily_id,user_id)).fetchone()
+        if not row or row['done_today']:
+            conn.rollback()
             return {"ok": False, "msg": tr_db(user_id=user_id, key="db_daily_already_done")}
-        d = dict(d)
+        d = dict(row)
+        buffs = json.loads(user['skill_buff_data'] or '{}')
+        if not isinstance(buffs, dict):
+            raise ValueError('invalid skill buff state')
+        streak_bonus = 2 if buffs.pop('double_streak', None) else 1
+        if streak_bonus == 2 and buffs.get('d09_nonboss_origin') == 'rogue':
+            buffs.pop('d09_nonboss_origin', None)
+        today = date.today().isoformat()
+        conn.execute("UPDATE dailies SET done_today=1, streak=?, last_done=?, last_action='up', fail_streak=0 WHERE id=?", (d['streak']+streak_bonus,today,daily_id))
+        conn.execute("UPDATE users SET skill_buff_data=?,total_dailies_done=total_dailies_done+1,total_tasks_completed=total_tasks_completed+1 WHERE id=?", (json.dumps(buffs),user_id))
+        new_total = conn.execute("SELECT total_tasks_completed FROM users WHERE id=?", (user_id,)).fetchone()[0]
+        restore_mp(user_id, 5)
+        check_achievements(user_id, "daily_complete", 1)
+        check_achievements(user_id, "total_tasks", new_total)
+        log_task_history(user_id, "daily", daily_id, "success", today)
+        result = gain_xp_gold(user_id, d["xp_reward"], d["gold_reward"])
+        if not result or not result.get('ok') or proxy.rolled_back or not conn.in_transaction:
+            conn.rollback()
+            return result or {"ok": False, "msg": tr_db(user_id=user_id, key="db_daily_already_done")}
+        conn.commit()
+        return result
+    except Exception:
+        conn.rollback()
+        raise
     finally:
+        _db_conn_local.conn = original
         conn.close()
-
-    today = date.today().isoformat()
-    buffs = get_skill_buffs(user_id)
-    streak_bonus = 2 if buffs.get("double_streak") else 1
-    if buffs.get("double_streak"):
-        buffs.pop("double_streak", None)
-        set_skill_buffs(user_id, buffs)
-    new_streak = d["streak"] + streak_bonus
-
-    conn2 = get_conn()
-    try:
-        conn2.execute("UPDATE dailies SET done_today=1, streak=?, last_done=?, last_action='up', fail_streak=0 WHERE id=?", (new_streak, today, daily_id))
-        conn2.execute("UPDATE users SET total_dailies_done=total_dailies_done+1 WHERE id=?", (user_id,))
-        conn2.execute("UPDATE users SET total_tasks_completed = total_tasks_completed + 1 WHERE id=?", (user_id,))
-        new_total = conn2.execute("SELECT total_tasks_completed FROM users WHERE id=?", (user_id,)).fetchone()[0]
-        conn2.commit()
-    finally:
-        conn2.close()
-
-    restore_mp(user_id, 5)
-    check_achievements(user_id, "daily_complete", 1)
-    check_achievements(user_id, "total_tasks", new_total)
-    today = date.today().isoformat()
-    log_task_history(user_id, "daily", daily_id, "success", today)
-    return gain_xp_gold(user_id, d["xp_reward"], d["gold_reward"])
 
 @retry_on_lock
 def fail_daily(user_id, daily_id):
@@ -5109,6 +5290,25 @@ SECURITY_QUESTIONS = [
     "Apa nama jalan tempat Anda tinggal saat kecil?",
 ]
 
+
+def security_question_key(question):
+    """Map historical numeric IDs and translated question text to a stable key."""
+    from translations import get_text
+    value = str(question or "").strip()
+    if value.isdigit() and 1 <= int(value) <= len(SECURITY_QUESTIONS):
+        return f"security_q{int(value)}"
+    for i in range(1, len(SECURITY_QUESTIONS) + 1):
+        key = f"security_q{i}"
+        if value in (get_text(key, "id"), get_text(key, "en")):
+            return key
+    return None
+
+
+def security_question_label(question, lang="id"):
+    from translations import get_text
+    key = security_question_key(question)
+    return get_text(key, lang) if key else str(question or "")
+
 # ── Inventory / Shop ──────────────────────────────────────────────────────────
 
 def get_inventory(user_id):
@@ -5417,39 +5617,38 @@ def spin_pet(user_id):
     import random as _rnd
     if is_account_locked(user_id):
         return {"ok": False, "msg": tr_db(user_id=user_id, key="db_account_locked_msg")}
-    u = get_user(user_id)
-    if not u:
-        return {"ok": False, "msg": tr_db(user_id=user_id, key="db_user_not_found")}
-    if u["gold"] < SPIN_COST:
-        return {"ok": False, "msg": tr_db(user_id=user_id, key="db_gold_insufficient", cost=SPIN_COST)}
-
-    state = get_spin_state(user_id)
-    rank = _spin_pick_rank(state["since_epic"], state["since_legendary"])
-    pool = [pid for pid, p in PETS_DATA.items() if p.get("rank") == rank]
-    if not pool:  # pengaman bila pool rank kosong
-        rank = "common"
-        pool = [pid for pid, p in PETS_DATA.items() if p.get("rank") == rank]
-    pet_id = _rnd.choice(pool)
-    pet = PETS_DATA[pet_id]
-
     conn = get_conn()
     try:
-        owned = conn.execute(
-            "SELECT id, level FROM user_pets WHERE user_id=? AND pet_id=?", (user_id, pet_id)
-        ).fetchone()
+        # Serialize the balance check, roll, pet award and pity update. Two
+        # simultaneous spins cannot both spend the same last 120 gold.
+        conn.execute("BEGIN IMMEDIATE")
+        user = conn.execute("SELECT gold FROM users WHERE id=?", (user_id,)).fetchone()
+        if not user:
+            conn.rollback()
+            return {"ok": False, "msg": tr_db(user_id=user_id, key="db_user_not_found")}
+        if float(user["gold"] or 0) < SPIN_COST:
+            conn.rollback()
+            return {"ok": False, "msg": tr_db(user_id=user_id, key="db_gold_insufficient", cost=SPIN_COST)}
+        row = conn.execute("SELECT * FROM pet_spin_state WHERE user_id=?", (user_id,)).fetchone()
+        state = {"since_epic": int(row["since_epic"] or 0) if row else 0,
+                 "since_legendary": int(row["since_legendary"] or 0) if row else 0}
+        rank = _spin_pick_rank(state["since_epic"], state["since_legendary"])
+        pool = [pid for pid, p in PETS_DATA.items() if p.get("rank") == rank]
+        if not pool:
+            rank = "common"
+            pool = [pid for pid, p in PETS_DATA.items() if p.get("rank") == rank]
+        pet_id = _rnd.choice(pool)
+        pet = PETS_DATA[pet_id]
+        owned = conn.execute("SELECT id, level FROM user_pets WHERE user_id=? AND pet_id=?", (user_id, pet_id)).fetchone()
         conn.execute("UPDATE users SET gold=gold-? WHERE id=?", (SPIN_COST, user_id))
         is_new = not owned
         dupe_exp = 0
         if owned:
-            # K2: duplikat → EXP latihan (50% biaya spin), pet lama aman.
             dupe_exp = int(SPIN_COST * SPIN_DUPE_EXP_RATIO)
             add_pet_exp(conn, owned["id"], dupe_exp)
         else:
-            conn.execute(
-                "INSERT INTO user_pets(user_id, pet_id, hunger, happiness) VALUES(?,?,100,50)",
-                (user_id, pet_id)
-            )
-        # Update state spin & pity
+            conn.execute("INSERT INTO user_pets(user_id, pet_id, hunger, happiness) VALUES(?,?,100,50)",
+                         (user_id, pet_id))
         hi = PET_RANKS.index(rank)
         conn.execute("""
             INSERT INTO pet_spin_state(user_id, spins_total, since_epic, since_legendary)
@@ -5463,6 +5662,9 @@ def spin_pet(user_id):
               1 if hi >= PET_RANKS.index("legendary") else state["since_legendary"] + 1,
               hi >= PET_RANKS.index("epic"), hi >= PET_RANKS.index("legendary")))
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
     if is_new:
@@ -5494,51 +5696,47 @@ def activate_pet_skill(user_id, pet_id):
     rank_cfg = PET_SKILL_RANK.get(rank)
     if not skill or not rank_cfg:
         return {"ok": False, "code": "no_skill", "msg": tr_db(user_id=user_id, key="db_pet_skill_none")}
-    upet = get_user_pet_by_id(user_id, pet_id)
-    if not upet:
-        return {"ok": False, "msg": tr_db(user_id=user_id, key="db_pet_not_found")}
-    upet = dict(upet)  # Row sqlite → dict agar .get() aman
-    if not upet.get("is_active"):
-        return {"ok": False, "code": "not_equipped", "msg": tr_db(user_id=user_id, key="db_pet_skill_not_equipped")}
-    level = int(upet["level"] or 1)
-    if level < rank_cfg["unlock_level"]:
-        return {"ok": False, "code": "locked",
-                "msg": tr_db(user_id=user_id, key="db_pet_skill_locked", level=rank_cfg["unlock_level"])}
     now = int(_time.time())
-    last = int(upet.get("skill_used_at") or 0)
-    wait = rank_cfg["cooldown"] - (now - last)
-    if wait > 0:
-        return {"ok": False, "code": "cooldown",
-                "msg": tr_db(user_id=user_id, key="db_pet_skill_cooldown", mins=(wait + 59) // 60),
-                "cooldown_left": wait}
-    u = get_user(user_id)
     mp_cost = rank_cfg["mp_cost"]
-    if (u.get("mp") or 0) < mp_cost:
-        return {"ok": False, "code": "no_mp", "msg": tr_db(user_id=user_id, key="db_pet_skill_no_mp", cost=mp_cost)}
-
-    power = round(skill["base"] + skill["per_level"] * level, 1)
-    effect = skill["effect"]
-    conn = get_conn()
+    conn = sqlite3.connect(DB_PATH, timeout=60.0); conn.row_factory = sqlite3.Row
     try:
-        conn.execute("UPDATE users SET mp=mp-? WHERE id=?", (mp_cost, user_id))
-        conn.execute("UPDATE user_pets SET skill_used_at=? WHERE id=?", (now, upet["id"]))
+        conn.execute('BEGIN IMMEDIATE')
+        user = conn.execute('SELECT mp,max_mp,is_locked,skill_buff_data FROM users WHERE id=?',(user_id,)).fetchone()
+        upet = conn.execute('SELECT * FROM user_pets WHERE user_id=? AND pet_id=?',(user_id,pet_id)).fetchone()
+        if not user or user['is_locked']:
+            conn.rollback(); return {"ok": False, "msg": tr_db(user_id=user_id, key="db_account_locked_msg")}
+        if not upet:
+            conn.rollback(); return {"ok": False, "msg": tr_db(user_id=user_id, key="db_pet_not_found")}
+        if not upet['is_active']:
+            conn.rollback(); return {"ok": False, "code": "not_equipped", "msg": tr_db(user_id=user_id, key="db_pet_skill_not_equipped")}
+        level = int(upet['level'] or 1)
+        if level < rank_cfg['unlock_level']:
+            conn.rollback(); return {"ok": False, "code": "locked", "msg": tr_db(user_id=user_id, key="db_pet_skill_locked", level=rank_cfg['unlock_level'])}
+        wait = rank_cfg['cooldown'] - (now - int(upet['skill_used_at'] or 0))
+        if wait > 0:
+            conn.rollback(); return {"ok": False, "code": "cooldown", "msg": tr_db(user_id=user_id, key="db_pet_skill_cooldown", mins=(wait+59)//60), "cooldown_left": wait}
+        if (user['mp'] or 0) < mp_cost:
+            conn.rollback(); return {"ok": False, "code": "no_mp", "msg": tr_db(user_id=user_id, key="db_pet_skill_no_mp", cost=mp_cost)}
+        power = round(skill['base'] + skill['per_level'] * level, 1)
+        effect = skill['effect']
+        buffs = json.loads(user['skill_buff_data'] or '{}')
+        if not isinstance(buffs, dict): raise ValueError('invalid skill buff state')
+        mp = user['mp'] - mp_cost
+        if effect == 'mp_restore':
+            mp = min(user['max_mp'], mp + int(power))
+        elif effect in ('xp_boost', 'gold_boost'):
+            kind = 'xp' if effect == 'xp_boost' else 'gold'
+            if buffs.get('d09_nonboss_origin') == ('mage' if kind == 'xp' else 'archer'):
+                buffs.pop('d09_nonboss_origin', None)
+            buffs[kind + '_multiplier'] = 1 + power / 100.0
+            buffs[kind + '_remaining'] = rank_cfg['actions']
+        conn.execute('UPDATE users SET mp=?,skill_buff_data=? WHERE id=?',(mp,json.dumps(buffs),user_id))
+        conn.execute('UPDATE user_pets SET skill_used_at=? WHERE id=?',(now,upet['id']))
         conn.commit()
+    except Exception:
+        conn.rollback(); raise
     finally:
         conn.close()
-
-    if effect == "mp_restore":
-        conn = get_conn()
-        conn.execute("UPDATE users SET mp=MIN(max_mp, mp+?) WHERE id=?", (int(power), user_id))
-        conn.commit(); conn.close()
-    else:
-        buffs = get_skill_buffs(user_id) or {}
-        if effect == "xp_boost":
-            buffs["xp_multiplier"] = 1 + power / 100.0
-            buffs["xp_remaining"] = rank_cfg["actions"]
-        elif effect == "gold_boost":
-            buffs["gold_multiplier"] = 1 + power / 100.0
-            buffs["gold_remaining"] = rank_cfg["actions"]
-        set_skill_buffs(user_id, buffs)
 
     return {
         "ok": True, "code": "cast",
@@ -6054,8 +6252,11 @@ def attack_boss(user_id, guild_id, action="light"):
 
     conn = None
     try:
-        conn = get_conn()
-        
+        conn = sqlite3.connect(DB_PATH, timeout=60.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN IMMEDIATE")
+
         # Ambil data user
         u = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
         if not u:
@@ -6087,6 +6288,16 @@ def attack_boss(user_id, guild_id, action="light"):
         ).fetchone()
         buffs = json.loads(buff_row["skill_buff_data"]) if buff_row and buff_row["skill_buff_data"] else {}
         shield_active = buffs.get("shield_active", False)
+        boss_skill = buffs.get("d09_boss")
+        if isinstance(boss_skill, dict):
+            valid = boss_skill.get('class') == u.get('avatar_class') and int(boss_skill.get('expires', 0) or 0) > int(time.time())
+            if not valid:
+                if boss_skill.get('class') == 'warrior':
+                    buffs.pop('shield_active', None); shield_active = False
+                buffs.pop('d09_boss', None); boss_skill = None
+                conn.execute("UPDATE users SET skill_buff_data=? WHERE id=?", (json.dumps(buffs), user_id))
+        else:
+            boss_skill = None
 
         # Hitung damage maksimum user
         base_damage = 25
@@ -6127,6 +6338,7 @@ def attack_boss(user_id, guild_id, action="light"):
             )
             conn.commit()
             conn.close()
+            conn = None
             return {
                 "ok": True,
                 "action": "block",
@@ -6194,6 +6406,13 @@ def attack_boss(user_id, guild_id, action="light"):
             user_damage = random.randint(1, max(1, max_dmg_action - 1))
             user_critical = False
 
+        # Offensive class effect is applied once to a valid damaging turn.
+        if boss_skill and boss_skill.get('kind') == 'attack':
+            percent = max(0, min(100, int(boss_skill.get('percent', 0))))
+            user_damage = int(user_damage * (100 + percent) / 100)
+            buffs.pop('d09_boss', None)
+            conn.execute("UPDATE users SET skill_buff_data=? WHERE id=?", (json.dumps(buffs), user_id))
+
         # Update attack_counts
         attack_counts = json.loads(boss["attack_counts"]) if boss.get("attack_counts") else {}
         key = str(user_id)
@@ -6241,15 +6460,28 @@ def attack_boss(user_id, guild_id, action="light"):
                         VALUES(?,?,?,?,?,?,?)
                     """, (m["user_id"], guild_id, boss["boss_name"], boss["boss_tier"], xp_reward, gold_reward, cnt))
 
-            conn.commit()
+            # Join immediate awards and associated local side effects to the
+            # boss transaction, so a failed reward cannot leave a defeated boss
+            # with consumed skill state and only part of its rewards applied.
+            original = getattr(_db_conn_local, 'conn', None)
+            if original is not None and original.in_transaction:
+                raise RuntimeError("Cannot join boss rewards to an existing transaction")
+            proxy = _RewardTransactionConnection(conn)
+            _db_conn_local.conn = proxy
+            try:
+                for uid in rewarded_members:
+                    awarded = gain_xp_gold(uid, xp_reward, gold_reward)
+                    if not awarded or not awarded.get('ok'):
+                        raise RuntimeError('Boss reward could not be awarded')
+                    check_achievements(uid, "boss_kill", 1)
+                    add_notification(uid, tr_db(user_id=uid, key="db_boss_defeated_notif", name=boss['boss_name']), "success")
+                if proxy.rolled_back or not conn.in_transaction:
+                    raise RuntimeError('Boss reward transaction ended unexpectedly')
+                conn.commit()
+            finally:
+                _db_conn_local.conn = original
             conn.close()
             conn = None
-
-            # Berikan reward setelah koneksi ditutup
-            for uid in rewarded_members:
-                gain_xp_gold(uid, xp_reward, gold_reward)
-                check_achievements(uid, "boss_kill", 1)
-                add_notification(uid, tr_db(user_id=uid, key="db_boss_defeated_notif", name=boss['boss_name']), "success")
 
             return {
                 "ok": True,
@@ -6291,10 +6523,19 @@ def attack_boss(user_id, guild_id, action="light"):
         if shield_active:
             boss_damage_raw = boss_damage_raw // 2
             buffs.pop("shield_active", None)
+            if boss_skill and boss_skill.get('class') == 'warrior': buffs.pop('d09_boss', None)
             conn.execute(
                 "UPDATE users SET skill_buff_data=? WHERE id=?",
                 (json.dumps(buffs), user_id)
             )
+
+        # Healer's independent guard applies after block; Warrior uses the
+        # existing shield above so it is never applied twice.
+        if boss_skill and boss_skill.get('class') == 'healer' and boss_skill.get('kind') == 'defense':
+            percent = max(0, min(100, int(boss_skill.get('percent', 0))))
+            boss_damage_raw = int(boss_damage_raw * (100 - percent) / 100)
+            buffs.pop('d09_boss', None)
+            conn.execute("UPDATE users SET skill_buff_data=? WHERE id=?", (json.dumps(buffs), user_id))
 
         # Damage ke user
         reduc = u.get("hp_damage_reduction", 0)
@@ -6343,9 +6584,12 @@ def attack_boss(user_id, guild_id, action="light"):
     except Exception as e:
         if conn:
             conn.rollback()
-            conn.close()
         log_crash(f"attack_boss error: {e}")
         return {"ok": False, "msg": f"Error: {str(e)}"}
+    finally:
+        if conn:
+            if conn.in_transaction: conn.rollback()
+            conn.close()
 
 def get_unclaimed_boss_rewards(user_id):
     """Ambil daftar reward boss yang belum diklaim oleh user"""
@@ -6358,56 +6602,74 @@ def get_unclaimed_boss_rewards(user_id):
     conn.close()
     return [dict(r) for r in rows]
 
+class _RewardTransactionConnection:
+    """Join nested XP/buff/achievement writes to the reward's transaction."""
+    def __init__(self, connection):
+        self._connection = connection
+        self.rolled_back = False
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    def commit(self):
+        # Helpers invoked by gain_xp_gold commit independently in ordinary calls.
+        # The outer reward transaction owns the only real commit.
+        pass
+
+    def rollback(self):
+        self.rolled_back = True
+        self._connection.rollback()
+
+    def close(self):
+        pass
+
+
 @retry_on_lock
 def claim_boss_reward(reward_id, user_id):
-    """Klaim reward, berikan XP dan Gold ke user, tandai sebagai sudah diklaim.
-    PENTING: Koneksi harus ditutup sebelum memanggil gain_xp_gold agar tidak terjadi
-    'database is locked' karena nested connections.
-    """
-    # ── Step 1: Baca data reward, lalu TUTUP koneksi ──────────────────────────
+    """Atomically claim and award XP/gold, including nested local side effects."""
     conn = get_conn()
+    if conn.in_transaction:
+        return {"ok": False, "msg": "Reward transaction already in progress"}
+    conn.execute("BEGIN IMMEDIATE")
+    original = _db_conn_local.conn
+    proxy = _RewardTransactionConnection(conn)
+    _db_conn_local.conn = proxy
+    reward = None
+    result = None
     try:
-        reward_row = conn.execute(
-            "SELECT * FROM boss_rewards WHERE id=? AND user_id=? AND is_claimed=0",
-            (reward_id, user_id)
-        ).fetchone()
-        if not reward_row:
+        row = conn.execute("SELECT * FROM boss_rewards WHERE id=? AND user_id=? AND is_claimed=0",
+                           (reward_id, user_id)).fetchone()
+        if not row:
+            conn.rollback()
             return {"ok": False, "msg": tr_db(user_id=user_id, key="db_boss_reward_invalid")}
-        reward = dict(reward_row)   # konversi ke dict sebelum close
-    except Exception as e:
-        log_crash(f"claim_boss_reward SELECT error: {e}")
-        return {"ok": False, "msg": f"Error membaca reward: {e}"}
-    finally:
-        conn.close()                # ← TUTUP sebelum panggil gain_xp_gold
-
-    # ── Step 2: Berikan reward (gain_xp_gold membuka/menutup koneksinya sendiri) ─
-    try:
+        reward = dict(row)
+        changed = conn.execute("UPDATE boss_rewards SET is_claimed=1 WHERE id=? AND user_id=? AND is_claimed=0",
+                               (reward_id, user_id)).rowcount
+        if changed != 1:
+            conn.rollback()
+            return {"ok": False, "msg": tr_db(user_id=user_id, key="db_boss_reward_invalid")}
         result = gain_xp_gold(user_id, reward["xp_reward"], reward["gold_reward"])
-    except Exception as e:
-        log_crash(f"claim_boss_reward gain_xp_gold error: {e}")
-        return {"ok": False, "msg": f"Error saat memberikan reward XP/Gold: {e}"}
-
-    # ── Step 3: Tandai sebagai diklaim (koneksi baru, tidak ada yg nested) ────
-    conn2 = get_conn()
-    try:
-        conn2.execute("UPDATE boss_rewards SET is_claimed=1 WHERE id=?", (reward_id,))
-        conn2.commit()
-    except Exception as e:
-        log_crash(f"claim_boss_reward UPDATE is_claimed error: {e}")
-        return {"ok": False, "msg": f"Error menandai reward sebagai diklaim: {e}"}
+        if not result or not result.get("ok"):
+            conn.rollback()
+            return result or {"ok": False, "msg": tr_db(user_id=user_id, key="db_boss_reward_invalid")}
+        boss_key = next((k for k, b in BOSSES.items()
+                         if b.get("name") == reward["boss_name"]
+                         and b.get("tier") == reward["boss_tier"]), None)
+        if boss_key:
+            _queue_cloud_econ(user_id, "boss_reward", "claim",
+                              {"boss_key": boss_key, "member_count": int(reward.get("member_count") or 1),
+                               "reward_id": int(reward_id)})
+        if proxy.rolled_back or not conn.in_transaction:
+            raise RuntimeError("Reward transaction ended unexpectedly")
+        conn.commit()
+    except Exception as error:
+        if conn.in_transaction:
+            conn.rollback()
+        log_crash(f"claim_boss_reward error: {error}")
+        return {"ok": False, "msg": str(error)}
     finally:
-        conn2.close()
-
-    # M09b (Kanal C): klaim dicatat server. Angka resmi dihitung server
-    # dari katalog bosses_server dibagi member_count baris ini; client
-    # tidak mengirim jumlah reward apa pun.
-    _boss_key = next((k for k, b in BOSSES.items()
-                      if b.get("name") == reward["boss_name"]
-                      and b.get("tier") == reward["boss_tier"]), None)
-    if _boss_key:
-        _queue_cloud_econ(user_id, "boss_reward", "claim",
-                          {"boss_key": _boss_key,
-                           "member_count": int(reward.get("member_count") or 1)})
+        _db_conn_local.conn = original
+        conn.close()
     return {
         "ok": True,
         "msg": tr_db(user_id=user_id, key="db_boss_reward_claimed", xp=reward['xp_reward'], gold=reward['gold_reward']),
@@ -6751,15 +7013,15 @@ def log_activity(user_id, action, detail, xp, gold):
 
 AVATAR_CLASSES = {
     "warrior": {"name": "Warrior", "icon": "⚔️",
-                "bonus": "HP+20%, Skill: Shield Bash (10 MP)"},
+                "bonus": "HP+10%, Skill: Shield Bash (10 MP)"},
     "mage":    {"name": "Mage",    "icon": "🧙",
-                "bonus": "XP+15%, Skill: Arcane Surge (15 MP)"},
+                "bonus": "XP+8%, Skill: Arcane Surge (15 MP)"},
     "archer":  {"name": "Archer",  "icon": "🏹",
-                "bonus": "Gold+10%, Skill: Gold Shot (10 MP)"},
+                "bonus": "Gold+6%, Skill: Gold Shot (10 MP)"},
     "healer":  {"name": "Healer",  "icon": "💊",
-                "bonus": "Skill: Regenerate +30 HP (20 MP)"},
+                "bonus": "HP damage -2, Skill: Regenerate +30 HP (20 MP)"},
     "rogue":   {"name": "Rogue",   "icon": "🗡️",
-                "bonus": "Streak bonus, Skill: Shadow Step (15 MP)"},
+                "bonus": "Boss DMG +3, Skill: Shadow Step (15 MP)"},
 }
 
 THEMES = {
@@ -6896,8 +7158,8 @@ def set_user_theme(user_id, key):
 def set_avatar(user_id, avatar_class=None, color=None,
                emoji=None, bio=None, display_name=None):
     kw = {}
-    if avatar_class and avatar_class in AVATAR_CLASSES:
-        kw["avatar_class"] = avatar_class
+    if avatar_class and avatar_class != (get_user(user_id) or {}).get("avatar_class"):
+        return {"ok": False, "msg": tr_db(user_id=user_id, key="d08_class_confirmation_required")}
     if color:
         kw["avatar_color"] = color
     if emoji:
@@ -6910,24 +7172,61 @@ def set_avatar(user_id, avatar_class=None, color=None,
         update_user(user_id, **kw)
     return {"ok": True, "msg": tr_db(user_id=user_id, key="db_avatar_updated")}
 
-def change_class(user_id, new_class):
-    """Ganti class avatar — maksimal sekali per 7 hari (P31: weekly cooldown)."""
+@retry_on_lock
+def change_class(user_id, new_class, confirmed=False):
+    """Change class with explicit consent and atomically forfeit local talents."""
     if new_class not in AVATAR_CLASSES:
         return {"ok": False, "msg": tr_db(user_id=user_id, key="db_class_unknown")}
-    u = get_user(user_id)
-    last_change = u.get("last_class_change", "")
-    today = date.today()
-    if last_change:
-        try:
-            last_dt = date.fromisoformat(str(last_change)[:10])
-        except ValueError:
-            last_dt = None
-        if last_dt is not None and (today - last_dt).days < 7:
-            remaining = 7 - (today - last_dt).days
-            if remaining <= 0:
-                remaining = 1
-            return {"ok": False, "msg": tr_db(user_id=user_id, key="db_class_change_cooldown_days", days=remaining)}
-    update_user(user_id, avatar_class=new_class, last_class_change=today.isoformat())
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.row_factory = sqlite3.Row
+    code = None
+    remaining = 0
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN IMMEDIATE")
+        u = conn.execute("SELECT avatar_class,last_class_change,level FROM users WHERE id=?", (user_id,)).fetchone()
+        if not u:
+            code = 'db_user_not_found'
+        elif u['avatar_class'] == new_class:
+            conn.rollback()
+            return {"ok": True, "unchanged": True, "msg": tr_db(user_id=user_id, key="d08_class_same")}
+        elif not confirmed:
+            code = 'd08_class_confirmation_required'
+        else:
+            today = date.today()
+            last = u['last_class_change'] or ''
+            try: last_dt = date.fromisoformat(str(last)[:10]) if last else None
+            except ValueError: last_dt = None
+            if last_dt and (today - last_dt).days < 7:
+                remaining = max(1, 7 - (today - last_dt).days)
+                code = 'db_class_change_cooldown_days'
+            else:
+                skill_row = conn.execute("SELECT skill_buff_data FROM users WHERE id=?", (user_id,)).fetchone()
+                skill_state = json.loads(skill_row['skill_buff_data'] or '{}')
+                if not isinstance(skill_state, dict): raise ValueError('invalid skill buff state')
+                old_boss = skill_state.pop('d09_boss', None)
+                if isinstance(old_boss, dict) and old_boss.get('class') == 'warrior': skill_state.pop('shield_active', None)
+                origin = skill_state.pop('d09_nonboss_origin', None)
+                if origin == 'mage':
+                    skill_state.pop('xp_multiplier', None); skill_state.pop('xp_remaining', None)
+                elif origin == 'archer':
+                    skill_state.pop('gold_multiplier', None); skill_state.pop('gold_remaining', None)
+                elif origin == 'rogue':
+                    skill_state.pop('double_streak', None)
+                conn.execute("DELETE FROM user_talents WHERE user_id=?", (user_id,))
+                conn.execute("UPDATE users SET avatar_class=?,last_class_change=?,talent_points_spent=0,skill_buff_data=? WHERE id=?", (new_class,today.isoformat(),json.dumps(skill_state),user_id))
+                conn.execute("""INSERT INTO talent_progress(user_id,high_milestone,earned) VALUES(?,?,0)
+                    ON CONFLICT(user_id) DO UPDATE SET earned=0,
+                    high_milestone=max(talent_progress.high_milestone,excluded.high_milestone)""", (user_id,max(0,(u['level'] or 1)//5)))
+                conn.commit()
+        if code:
+            conn.rollback()
+            return {"ok": False, "msg": tr_db(user_id=user_id, key=code, days=remaining)}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
     update_class_passive_buffs(user_id)
     recalculate_all_buffs(user_id)
     apply_hp_multiplier(user_id)
@@ -8273,18 +8572,40 @@ def send_guild_invite(leader_id, friend_id):
 
 
 # ─────────────────────────────────────────────────────────────────────────────── #
+# Prefix marks the normalization policy, not the hashing algorithm. Old PBKDF2
+# hashes were lowercased before hashing and cannot reveal their original case.
+_SECURITY_ANSWER_EXACT_PREFIX = "security_exact_v1$"
+
+
 def set_security_question(user_id, question, answer):
-    """Simpan pertanyaan & jawaban keamanan (jawaban di-hash PBKDF2)"""
+    """Store a new case-sensitive security answer using a salted password hash."""
+    if not isinstance(answer, str) or not answer.strip():
+        raise ValueError("security_answer_required")
+    encoded = _SECURITY_ANSWER_EXACT_PREFIX + _hash_password(answer)
     conn = get_conn()
     conn.execute(
         "UPDATE users SET security_question=?, security_answer_hash=? WHERE id=?",
-        (question, _hash_password(answer.strip().lower()), user_id)
+        (question, encoded, user_id)
     )
     conn.commit()
     conn.close()
 
+
+def security_answer_is_legacy(user_id):
+    """Identify answers which still need the case-sensitive transition."""
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT security_answer_hash FROM users WHERE id=?", (user_id,)
+    ).fetchone()
+    conn.close()
+    stored = row["security_answer_hash"] if row else None
+    return bool(stored and not stored.startswith(_SECURITY_ANSWER_EXACT_PREFIX))
+
+
 def verify_security_answer(user_id, answer):
-    """Cek apakah jawaban cocok"""
+    """Verify exact new answers; preserve legacy normalization until replaced."""
+    if not isinstance(answer, str):
+        return False
     conn = get_conn()
     row = conn.execute(
         "SELECT security_answer_hash FROM users WHERE id=?",
@@ -8293,18 +8614,43 @@ def verify_security_answer(user_id, answer):
     conn.close()
     if not row or not row["security_answer_hash"]:
         return False
-    return _verify_password(answer.strip().lower(), row["security_answer_hash"])
+    stored = row["security_answer_hash"]
+    if stored.startswith(_SECURITY_ANSWER_EXACT_PREFIX):
+        return _verify_password(answer, stored[len(_SECURITY_ANSWER_EXACT_PREFIX):])
+    return _verify_password(answer.strip().lower(), stored)
 
-def reset_password_by_security(user_id, new_password):
-    """Reset password tanpa perlu email, asumsi sudah verifikasi jawaban"""
+def reset_password_by_security(user_id, new_password, new_answer=None, verified_answer=None):
+    """Reset after verification; legacy answers must be replaced atomically."""
     ok_pw, key = validate_password_strength(new_password)
     if not ok_pw:
         return {"ok": False, "msg": tr_db(user_id=user_id, key=key)}
     conn = get_conn()
-    conn.execute(
-        "UPDATE users SET password_hash=? WHERE id=?",
-        (_hash_password(new_password), user_id)
-    )
+    row = conn.execute("SELECT security_answer_hash FROM users WHERE id=?", (user_id,)).fetchone()
+    if not row:
+        conn.close()
+        return {"ok": False, "msg": "user_not_found"}
+    old_hash = row["security_answer_hash"] or ""
+    legacy = bool(old_hash and not old_hash.startswith(_SECURITY_ANSWER_EXACT_PREFIX))
+    if verified_answer is not None:
+        candidate = verified_answer if not legacy else verified_answer.strip().lower()
+        digest = old_hash[len(_SECURITY_ANSWER_EXACT_PREFIX):] if not legacy else old_hash
+        if not _verify_password(candidate, digest):
+            conn.close()
+            return {"ok": False, "msg": "invalid_answer"}
+    if legacy and (not isinstance(new_answer, str) or not new_answer.strip()):
+        conn.close()
+        return {"ok": False, "msg": "security_answer_upgrade_required"}
+    if legacy:
+        replacement = _SECURITY_ANSWER_EXACT_PREFIX + _hash_password(new_answer)
+        cursor = conn.execute("UPDATE users SET password_hash=?, security_answer_hash=? WHERE id=? AND security_answer_hash=?",
+                              (_hash_password(new_password), replacement, user_id, old_hash))
+    else:
+        cursor = conn.execute("UPDATE users SET password_hash=? WHERE id=? AND security_answer_hash=?",
+                              (_hash_password(new_password), user_id, old_hash))
+    if cursor.rowcount != 1:
+        conn.rollback()
+        conn.close()
+        return {"ok": False, "msg": "security_answer_changed"}
     conn.commit()
     conn.close()
     delete_all_session_tokens(user_id)
@@ -12345,6 +12691,73 @@ def get_next_reminder_datetime(current_dt_str, repeat_type, repeat_days, repeat_
 #  CALENDAR NOTES
 # ═══════════════════════════════════════════════════════════════════
 @retry_on_lock
+def list_calendar_agenda(user_id, date_str):
+    """Return one day's local agenda in time order, untimed entries last."""
+    _validate_agenda_date(date_str)
+    conn = get_conn()
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM calendar_agenda_items WHERE user_id=? AND agenda_date=? "
+        "ORDER BY local_time IS NULL, local_time, created_at, id", (user_id, date_str))]
+
+
+def _validate_agenda_date(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        raise ValueError("invalid_date")
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        raise ValueError("invalid_date") from None
+
+
+def save_calendar_agenda(user_id, item_id, date_str, title, description='', local_time=None, completed=False, reminder_enabled=False):
+    """Idempotent, account-scoped local agenda upsert; rejects ownership collisions."""
+    try:
+        item_id = str(uuid.UUID(str(item_id)))
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError("invalid_id") from None
+    _validate_agenda_date(date_str)
+    if not isinstance(title, str) or not title.strip() or len(title) > 200:
+        raise ValueError("invalid_title")
+    if not isinstance(description, str) or len(description) > 10000:
+        raise ValueError("invalid_description")
+    if local_time in ('', None):
+        local_time = None
+    elif not isinstance(local_time, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", local_time):
+        raise ValueError("invalid_time")
+    if not isinstance(completed, bool):
+        raise ValueError("invalid_completion")
+    if not isinstance(reminder_enabled, bool) or (reminder_enabled and not local_time):
+        raise ValueError("invalid_reminder")
+    conn = get_conn()
+    try:
+        existing = conn.execute("SELECT * FROM calendar_agenda_items WHERE id=?", (item_id,)).fetchone()
+        if existing and existing['user_id'] != user_id:
+            raise ValueError("invalid_id")
+        reset = not existing or (existing['agenda_date'] != date_str or existing['local_time'] != local_time
+                                  or not existing['reminder_enabled'] or existing['completed'])
+        conn.execute("""INSERT INTO calendar_agenda_items(id,user_id,agenda_date,title,description,local_time,completed,reminder_enabled)
+            VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+            agenda_date=excluded.agenda_date,title=excluded.title,description=excluded.description,
+            local_time=excluded.local_time,completed=excluded.completed,reminder_enabled=excluded.reminder_enabled,
+            reminder_delivered_at=CASE WHEN ? THEN NULL ELSE reminder_delivered_at END,
+            reminder_error=CASE WHEN ? THEN NULL ELSE reminder_error END,updated_at=datetime('now')
+            WHERE calendar_agenda_items.user_id=excluded.user_id""",
+            (item_id, user_id, date_str, title.strip(), description, local_time, int(completed), int(reminder_enabled), int(reset), int(reset)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {'ok': True, 'id': item_id}
+
+
+def delete_calendar_agenda(user_id, item_id):
+    conn = get_conn()
+    conn.execute("DELETE FROM calendar_agenda_items WHERE id=? AND user_id=?", (str(item_id), user_id))
+    conn.commit()
+    return {'ok': True}
+
+
+@retry_on_lock
 def get_calendar_notes(user_id, year=None, month=None):
     """Ambil catatan kalender untuk user, opsional filter tahun/bulan."""
     conn = get_conn()
@@ -12434,99 +12847,31 @@ def stop_periodic_checkpoint():
     force_checkpoint()
 
 # ========== GET ALL ACTIVE BUFFS ==========
+def format_buff_number(value, lang="en"):
+    """Format a display-only number, never modifying the stored game value."""
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+    try:
+        number = Decimal(str(value))
+        if not number.is_finite():
+            return "0"
+        number = number.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+        if not number:
+            number = abs(number)
+        text = format(number, "f").rstrip("0").rstrip(".") if number % 1 else format(number, ".0f")
+        return text.replace(".", ",") if lang == "id" else text
+    except (InvalidOperation, ValueError, TypeError):
+        return "0"
+
+
 def get_all_active_buffs(user_id):
-    """Ambil semua buff aktif user dalam bentuk list of string (Indonesia)."""
-    u = get_user(user_id)
-    if not u:
-        return []
-    buffs = []
-    
-    # 1. XP Multiplier
-    if u.get("xp_multiplier", 1.0) > 1.001:
-        buffs.append(f"📈 XP Multiplier: x{u['xp_multiplier']:.2f}")
-    # 2. Gold Multiplier
-    if u.get("gold_multiplier", 1.0) > 1.001:
-        buffs.append(f"💰 Gold Multiplier: x{u['gold_multiplier']:.2f}")
-    # 3. Boss Damage Bonus
-    if u.get("boss_damage_bonus", 0) > 0:
-        buffs.append(f"⚔️ Boss Damage: +{u['boss_damage_bonus']:.0f}")
-    # 4. HP Damage Reduction
-    if u.get("hp_damage_reduction", 0) > 0:
-        buffs.append(f"🛡️ HP Reduction: -{u['hp_damage_reduction']:.0f}")
-    # 5. MP Bonus
-    if u.get("mp_bonus", 0) > 0:
-        buffs.append(f"💙 Max MP: +{u['mp_bonus']}")
-    # 6. Revive
-    if u.get("has_revive", 0):
-        buffs.append("🗿 Totem of Life (revive once)")
-    # 7. Critical Chance
-    if u.get("crit_chance", 10) > 10:
-        buffs.append(f"⚡ Critical Chance: +{u['crit_chance']-10}%")
-    # 8. Block Chance
-    if u.get("block_chance", 20) > 20:
-        buffs.append(f"🛡️ Block Chance: +{u['block_chance']-20}%")
-    # 9. Block Strength
-    if u.get("block_strength", 10) > 10:
-        buffs.append(f"🛡️ Block Strength: +{u['block_strength']-10}")
-    # 10. Spyglass
-    if u.get("has_spyglass", 0):
-        buffs.append("🔭 Spyglass (reveal boss stats)")
-    
-    # 11. Guild buffs
-    guild_id = u.get("guild_id")
-    if guild_id:
-        conn = get_conn()
-        g = conn.execute("SELECT buff_xp, buff_gold, buff_damage, crit_chance FROM guilds WHERE id=?", (guild_id,)).fetchone()
-        conn.close()
-        if g:
-            if g["buff_xp"] > 0:
-                buffs.append(f"🏰 Guild XP Bonus: +{g['buff_xp']:.0f}%")
-            if g["buff_gold"] > 0:
-                buffs.append(f"🏰 Guild Gold Bonus: +{g['buff_gold']:.0f}%")
-            if g["buff_damage"] > 0:
-                buffs.append(f"🏰 Guild Damage: +{g['buff_damage']:.0f}")
-            if g["crit_chance"] > 0:
-                buffs.append(f"🏰 Guild Crit Chance: +{g['crit_chance']}%")
-    
-    # 12. Pet aktif
-    conn = get_conn()
-    active_pet = conn.execute(
-        "SELECT pet_id, level FROM user_pets WHERE user_id=? AND is_active=1",
-        (user_id,)
-    ).fetchone()
-    conn.close()
-    if active_pet:
-        pet = PETS_DATA.get(active_pet["pet_id"], {})
-        pet_name = pet.get('name', active_pet["pet_id"])
-        bonus = pet.get('bonus', '')
-        level = active_pet["level"]
-        buffs.append(f"🐾 {pet_name} (Lv.{level}): {bonus}")
-    
-    # 13. Class passive
-    class_buffs = get_class_passive_buffs(user_id)
-    if class_buffs.get("hp_multiplier", 1.0) > 1.001:
-        hp_bonus = (class_buffs['hp_multiplier']-1)*100
-        buffs.append(f"❤️ Class HP Bonus: +{hp_bonus:.0f}%")
-    if class_buffs.get("streak_bonus", 0):
-        buffs.append("🔥 Class Streak Bonus: +1 streak")
-    
-    # 14. Skill buffs aktif
-    skill_buffs = get_skill_buffs(user_id)
-    if skill_buffs.get("shield_active"):
-        buffs.append("🛡️ Shield Bash (next boss damage -50%)")
-    if skill_buffs.get("xp_multiplier") and skill_buffs.get("xp_remaining", 0) > 0:
-        buffs.append(f"✨ Arcane Surge: +30% XP for {skill_buffs['xp_remaining']} habits")
-    if skill_buffs.get("gold_multiplier") and skill_buffs.get("gold_remaining", 0) > 0:
-        buffs.append(f"🏹 Gold Shot: +50% Gold for {skill_buffs['gold_remaining']} habit")
-    if skill_buffs.get("double_streak"):
-        buffs.append("🗡️ Shadow Step: +1 streak for next daily")
-    
-    # 15. Rebirth buff
-    rebirth_count = u.get("rebirth_count", 0)
-    if rebirth_count > 0:
-        buffs.append(f"🌀 Rebirth Bonus: +{rebirth_count*10}% XP, +{rebirth_count*5}% Gold")
-    
-    return buffs
+    """Localized text for legacy Qt callers, derived from structured values."""
+    result = []
+    for item in get_active_buffs_structured(user_id):
+        params = {key: value for key, value in item.items() if key != "key"}
+        label = tr_db(user_id=user_id, key=item["key"], **params)
+        prefix = tr_db(user_id=user_id, key="d05_detail_label" if item.get("section") == "detail" else "d05_total_label")
+        result.append(f"{prefix}: {label}")
+    return result
 
 
 def get_active_buffs_structured(user_id):
@@ -12541,39 +12886,77 @@ def get_active_buffs_structured(user_id):
         return []
     items = []
 
+    section = "total"
     def add(key, **params):
-        items.append({"key": key, **params})
+        items.append({"key": key, "section": section, **params})
 
-    # 1. XP Multiplier
-    if u.get("xp_multiplier", 1.0) > 1.001:
-        add("buff_xp_multiplier", value=f"{u['xp_multiplier']:.2f}")
-    # 2. Gold Multiplier
-    if u.get("gold_multiplier", 1.0) > 1.001:
-        add("buff_gold_multiplier", value=f"{u['gold_multiplier']:.2f}")
-    # 3. Boss Damage Bonus
+    lang = u.get("language") or "id"
+    fmt = lambda value: format_buff_number(value, lang)
+    # Aggregate effects are taken directly from the actual stored character stats.
+    if u.get("xp_multiplier", 1.0) > 1.0:
+        add("buff_xp_multiplier", value=fmt(u["xp_multiplier"]))
+    if u.get("gold_multiplier", 1.0) > 1.0:
+        add("buff_gold_multiplier", value=fmt(u["gold_multiplier"]))
     if u.get("boss_damage_bonus", 0) > 0:
-        add("buff_boss_damage", value=int(u["boss_damage_bonus"]))
-    # 4. HP Damage Reduction
+        add("buff_boss_damage", value=fmt(u["boss_damage_bonus"]))
     if u.get("hp_damage_reduction", 0) > 0:
-        add("buff_hp_reduction", value=int(u["hp_damage_reduction"]))
-    # 5. MP Bonus
+        add("buff_hp_reduction", value=fmt(u["hp_damage_reduction"]))
     if u.get("mp_bonus", 0) > 0:
-        add("buff_mp_bonus", value=int(u["mp_bonus"]))
-    # 6. Revive
+        add("buff_mp_bonus", value=fmt(u["mp_bonus"]))
     if u.get("has_revive", 0):
         add("buff_revive")
-    # 7. Critical Chance
     if u.get("crit_chance", 10) > 10:
-        add("buff_crit_chance", value=int(u["crit_chance"] - 10))
-    # 8. Block Chance
+        add("buff_crit_chance", value=fmt(u["crit_chance"] - 10))
     if u.get("block_chance", 20) > 20:
-        add("buff_block_chance", value=int(u["block_chance"] - 20))
-    # 9. Block Strength
+        add("buff_block_chance", value=fmt(u["block_chance"] - 20))
     if u.get("block_strength", 10) > 10:
-        add("buff_block_strength", value=int(u["block_strength"] - 10))
+        add("buff_block_strength", value=fmt(u["block_strength"] - 10))
+
     # 10. Spyglass
     if u.get("has_spyglass", 0):
         add("buff_spyglass")
+
+    # Everything below explains a source or an independent conditional effect;
+    # it must not be summed again with the aggregates above.
+    section = "detail"
+    effect_labels = (("xp_pct", "d05_pet_xp"), ("gold_pct", "d05_pet_gold"),
+                     ("boss_dmg", "d05_pet_damage"), ("hp_reduc", "d05_pet_reduction"),
+                     ("mp_bonus", "d05_effect_mp"), ("crit_chance", "d05_effect_crit"),
+                     ("block_chance", "d05_effect_block"), ("block_strength", "d05_effect_block_strength"))
+    def effect_text(effects, scale=1.0, equipment=False):
+        labels = []
+        for field, key in effect_labels:
+            value = (effects or {}).get(field, 0) * scale
+            # Recalculation truncates each equipped item's MP contribution.
+            if field == "mp_bonus" and equipment:
+                value = int(value)
+            if value:
+                labels.append(tr_db(user_id=user_id, key=key, value=fmt(value)))
+        if (effects or {}).get("revive"):
+            labels.append(tr_db(user_id=user_id, key="buff_revive"))
+        return ", ".join(labels)
+
+    conn = get_conn()
+    equipment = conn.execute("""SELECT item_id, MAX(COALESCE(enchant_level,0)) AS level
+        FROM inventory WHERE user_id=? AND equipped=1 GROUP BY item_id ORDER BY item_id""", (user_id,)).fetchall()
+    talents = conn.execute("SELECT talent_key FROM user_talents WHERE user_id=? ORDER BY talent_key", (user_id,)).fetchall()
+    conn.close()
+    for equipped in equipment:
+        item = SHOP_ITEMS.get(equipped["item_id"], {})
+        effects = effect_text(item.get("buff", {}), 1 + ENCHANT_BUFF_BONUS * equipped["level"], True)
+        if equipped["item_id"] == "spyglass":
+            effects = ", ".join(filter(None, (effects, tr_db(user_id=user_id, key="buff_spyglass"))))
+        if effects:
+            add("d05_source_equipment", name=item.get("name", equipped["item_id"]), bonus=effects)
+    for unlocked in talents:
+        talent = TALENTS.get(unlocked["talent_key"], {})
+        # recalculate_all_buffs currently applies only these five talent keys.
+        effects = {k: v for k, v in talent.get("buff", {}).items()
+                   if k in ("xp_pct", "gold_pct", "boss_dmg", "hp_reduc", "mp_bonus")}
+        label = effect_text(effects)
+        if label:
+            name = talent.get("name") or (unlocked["talent_key"], unlocked["talent_key"])
+            add("d05_source_talent", name=name[0 if lang == "id" else 1], bonus=label)
 
     # 11. Guild buffs
     guild_id = u.get("guild_id")
@@ -12586,47 +12969,73 @@ def get_active_buffs_structured(user_id):
         conn.close()
         if g:
             if g["buff_xp"] > 0:
-                add("buff_guild_xp", value=int(g["buff_xp"]))
+                add("buff_guild_xp", value=fmt(g["buff_xp"]))
             if g["buff_gold"] > 0:
-                add("buff_guild_gold", value=int(g["buff_gold"]))
+                add("buff_guild_gold", value=fmt(g["buff_gold"]))
             if g["buff_damage"] > 0:
-                add("buff_guild_damage", value=int(g["buff_damage"]))
+                add("buff_guild_damage", value=fmt(g["buff_damage"]))
             if g["crit_chance"] > 0:
-                add("buff_guild_crit", value=int(g["crit_chance"]))
+                add("buff_guild_crit", value=fmt(g["crit_chance"]))
 
-    # 12. Pet aktif
+    # Match recalculate_all_buffs: every active pet contributes its scaled
+    # base effects, not the unscaled marketing description in the catalog.
     conn = get_conn()
-    active_pet = conn.execute(
-        "SELECT pet_id, level FROM user_pets WHERE user_id=? AND is_active=1",
-        (user_id,),
-    ).fetchone()
+    active_pets = conn.execute("SELECT pet_id, level FROM user_pets WHERE user_id=? AND is_active=1 ORDER BY id", (user_id,)).fetchall()
     conn.close()
-    if active_pet:
+    pet_keys = (("xp_pct", "d05_pet_xp"), ("gold_pct", "d05_pet_gold"),
+                ("boss_dmg", "d05_pet_damage"), ("hp_reduc", "d05_pet_reduction"))
+    for active_pet in active_pets:
         pet = PETS_DATA.get(active_pet["pet_id"], {})
-        add(
-            "buff_pet",
-            name=pet.get("name", active_pet["pet_id"]),
-            level=int(active_pet["level"]),
-            bonus=pet.get("bonus", ""),
-        )
+        level = int(active_pet["level"] or 1)
+        scale = 1 + (level - 1) * 0.05
+        bonus = []
+        for key, label in pet_keys:
+            value = (pet.get("base_buff") or {}).get(key, 0) * scale
+            if value:
+                bonus.append(tr_db(user_id=user_id, key=label, value=fmt(value)))
+        add("buff_pet", name=(pet.get("name_id") if lang == "id" else pet.get("name")) or active_pet["pet_id"],
+            level=level, bonus=", ".join(bonus) or tr_db(user_id=user_id, key="d05_pet_no_bonus"))
 
     # 13. Class passive
     class_buffs = get_class_passive_buffs(user_id)
     if class_buffs.get("hp_multiplier", 1.0) > 1.001:
-        add("buff_class_hp", value=int((class_buffs["hp_multiplier"] - 1) * 100))
-    if class_buffs.get("streak_bonus", 0):
-        add("buff_class_streak")
+        add("buff_class_hp", value=fmt((class_buffs["hp_multiplier"] - 1) * 100))
+    if class_buffs.get("hp_reduc", 0):
+        add("d09_passive_healer", value=fmt(class_buffs["hp_reduc"]))
+    if class_buffs.get("boss_dmg", 0):
+        add("d09_passive_rogue", value=fmt(class_buffs["boss_dmg"]))
+
+    if class_buffs.get("xp_multiplier", 1.0) != 1.0:
+        add("d05_source_class_xp", value=fmt((class_buffs["xp_multiplier"] - 1) * 100))
+    if class_buffs.get("gold_multiplier", 1.0) != 1.0:
+        add("d05_source_class_gold", value=fmt((class_buffs["gold_multiplier"] - 1) * 100))
 
     # 14. Skill buffs aktif
     skill_buffs = get_skill_buffs(user_id)
-    if skill_buffs.get("shield_active"):
+    current_boss = skill_buffs.get('d09_boss')
+    try:
+        show_shield = not isinstance(current_boss, dict) or (
+            current_boss.get('class') == u.get('avatar_class') and int(current_boss.get('expires', 0)) > int(time.time()))
+    except (ValueError, TypeError):
+        show_shield = False
+    if skill_buffs.get("shield_active") and show_shield:
         add("buff_skill_shield")
     if skill_buffs.get("xp_multiplier") and skill_buffs.get("xp_remaining", 0) > 0:
-        add("buff_skill_arcane", value=int(skill_buffs["xp_remaining"]))
+        add("d05_skill_xp", value=fmt((skill_buffs["xp_multiplier"] - 1) * 100), remaining=int(skill_buffs["xp_remaining"]))
     if skill_buffs.get("gold_multiplier") and skill_buffs.get("gold_remaining", 0) > 0:
-        add("buff_skill_goldshot", value=int(skill_buffs["gold_remaining"]))
+        add("d05_skill_gold", value=fmt((skill_buffs["gold_multiplier"] - 1) * 100), remaining=int(skill_buffs["gold_remaining"]))
     if skill_buffs.get("double_streak"):
         add("buff_skill_shadow")
+
+    boss_effect = skill_buffs.get("d09_boss")
+    if isinstance(boss_effect, dict) and boss_effect.get('class') == u.get('avatar_class'):
+        try:
+            if int(boss_effect.get('expires', 0)) > int(time.time()):
+                kind = 'd09_effect_attack' if boss_effect.get('kind') == 'attack' else 'd09_effect_defense'
+                if boss_effect.get('class') != 'warrior':
+                    add(kind, value=fmt(boss_effect.get('percent', 0)))
+        except (TypeError, ValueError):
+            pass
 
     # 15. Rebirth buff
     rebirth_count = u.get("rebirth_count", 0)
@@ -13635,6 +14044,52 @@ def get_enchant_level(user_id, item_id):
     return row["enchant_level"] if row else 0
 
 
+def get_enchant_preview(user_id, item_id):
+    """Read-only display of the exact row and effect formulas used by enchant_item."""
+    item = SHOP_ITEMS.get(item_id)
+    if not item or item.get('type') == 'consumable':
+        return {'ok': False, 'code': 'not_allowed'}
+    conn = get_conn()
+    inv = conn.execute("SELECT * FROM inventory WHERE user_id=? AND item_id=?", (user_id, item_id)).fetchone()
+    user = conn.execute("SELECT xp FROM users WHERE id=?", (user_id,)).fetchone()
+    conn.close()
+    if not inv or not user:
+        return {'ok': False, 'code': 'not_owned'}
+    lvl = int(inv['enchant_level'] or 0)
+    next_lvl = lvl + 1 if lvl < ENCHANT_MAX_LEVEL else None
+    specs = {
+        'boss_dmg': ('boss_damage', 'flat'), 'xp_pct': ('xp', 'percent'),
+        'gold_pct': ('gold', 'percent'), 'hp_reduc': ('hp_reduction', 'flat'),
+        'mp_bonus': ('mp', 'integer'), 'crit_chance': ('crit', 'percent'),
+        'block_chance': ('block', 'percent'), 'block_strength': ('block_strength', 'percent'),
+        'revive': ('revive', 'flag'),
+    }
+    def val(base, level, kind):
+        if kind == 'flag':
+            return bool(base)
+        scaled = base * (1.0 + ENCHANT_BUFF_BONUS * level)
+        return int(scaled) if kind == 'integer' else scaled
+    effects = []
+    unknown = False
+    for key, base in item.get('buff', {}).items():
+        if key not in specs:
+            unknown = True
+            continue
+        effect, kind = specs[key]
+        effects.append({'key': effect, 'kind': kind, 'current': val(base, lvl, kind),
+                        'next': val(base, next_lvl, kind) if next_lvl is not None else None})
+    if item_id == 'spyglass':
+        effects.append({'key': 'spyglass', 'kind': 'flag', 'current': True,
+                        'next': True if next_lvl is not None else None})
+    xp = int(user['xp'] or 0)
+    cost = enchant_cost(lvl) if next_lvl is not None else None
+    return {'ok': True, 'itemId': item_id, 'rowId': inv['id'], 'level': lvl,
+            'maxLevel': ENCHANT_MAX_LEVEL, 'nextLevel': next_lvl, 'cost': cost,
+            'xp': xp, 'canEnchant': cost is not None and xp >= cost,
+            'equipped': bool(inv['equipped']), 'bonusPerLevel': ENCHANT_BUFF_BONUS * 100,
+            'effects': effects, 'hasUnknownEffects': unknown}
+
+
 @retry_on_lock
 def enchant_item(user_id, item_id):
     """Naikkan enchant level item equipment sebesar 1, bayar dengan XP."""
@@ -14136,8 +14591,8 @@ TALENTS = {
                            "name": ("Archmage", "Archmage"), "buff": {"xp_pct": 15},
                            "desc": ("+15% XP", "+15% XP")},
     "mage_t3_hex":        {"class": "mage", "tier": 3, "icon": "🪄",
-                           "name": ("Hexer", "Hexer"), "buff": {"boss_dmg": 6},
-                           "desc": ("+6 Boss DMG", "+6 Boss DMG")},
+                           "name": ("Hexer", "Hexer"), "buff": {"boss_dmg": 10},
+                           "desc": ("+10 Boss DMG", "+10 Boss DMG")},
     # Archer 🏹
     "archer_t1_keen":     {"class": "archer", "tier": 1, "icon": "🎯",
                            "name": ("Keen Eye", "Keen Eye"), "buff": {"xp_pct": 6},
@@ -14174,8 +14629,8 @@ TALENTS = {
                            "name": ("Guardian", "Guardian"), "buff": {"hp_reduc": 10},
                            "desc": ("-10 HP dari tiap kerusakan", "-10 HP from every hit")},
     "healer_t3_holy":     {"class": "healer", "tier": 3, "icon": "✨",
-                           "name": ("Holy Strike", "Holy Strike"), "buff": {"boss_dmg": 6},
-                           "desc": ("+6 Boss DMG", "+6 Boss DMG")},
+                           "name": ("Holy Strike", "Holy Strike"), "buff": {"boss_dmg": 8},
+                           "desc": ("+8 Boss DMG", "+8 Boss DMG")},
     # Rogue 🗡
     "rogue_t1_pick":      {"class": "rogue", "tier": 1, "icon": "🪙",
                            "name": ("Pickpocket", "Pickpocket"), "buff": {"gold_pct": 6},
@@ -14193,8 +14648,8 @@ TALENTS = {
                            "name": ("Phantom", "Phantom"), "buff": {"gold_pct": 15},
                            "desc": ("+15% Gold", "+15% Gold")},
     "rogue_t3_assassin":  {"class": "rogue", "tier": 3, "icon": "🗡️",
-                           "name": ("Assassin", "Assassin"), "buff": {"boss_dmg": 8},
-                           "desc": ("+8 Boss DMG", "+8 Boss DMG")},
+                           "name": ("Assassin", "Assassin"), "buff": {"boss_dmg": 12},
+                           "desc": ("+12 Boss DMG", "+12 Boss DMG")},
 }
 
 TALENT_POINT_PER_LEVELS = 5   # 1 poin tiap 5 level
@@ -14206,9 +14661,10 @@ def get_talent_state(user_id):
     cls = u.get("avatar_class", "warrior")
     lang = u.get("language", "id")
     level = u.get("level", 1) or 1
-    earned = level // TALENT_POINT_PER_LEVELS
     spent = u.get("talent_points_spent", 0) or 0
     conn = get_conn()
+    progress = conn.execute("SELECT earned FROM talent_progress WHERE user_id=?", (user_id,)).fetchone()
+    earned = progress["earned"] if progress else level // TALENT_POINT_PER_LEVELS
     rows = conn.execute("SELECT talent_key FROM user_talents WHERE user_id=?",
                         (user_id,)).fetchall()
     conn.close()
@@ -14219,11 +14675,24 @@ def get_talent_state(user_id):
         if t["class"] != cls:
             continue
         idx = 0 if lang == "id" else 1
-        tiers[t["tier"]].append({
+        tier = t["tier"]
+        if key in unlocked:
+            reason = "owned"
+        elif max(0, earned - spent) < tier:
+            reason = "points"
+        elif level < tier * TALENT_POINT_PER_LEVELS:
+            reason = "level"
+        elif tier > 1 and not any(k in unlocked for k, node in TALENTS.items()
+                                  if node["class"] == cls and node["tier"] == tier - 1):
+            reason = "prereq"
+        else:
+            reason = None
+        tiers[tier].append({
             "key": key, "icon": t["icon"], "name": t["name"][idx],
-            "desc": t["desc"][idx], "tier": t["tier"],
-            "unlocked": key in unlocked,
-            "tier_req_level": t["tier"] * TALENT_POINT_PER_LEVELS,
+            "desc": t["desc"][idx], "tier": tier,
+            "unlocked": key in unlocked, "cost": tier,
+            "can_unlock": reason is None, "lock_reason": reason,
+            "tier_req_level": tier * TALENT_POINT_PER_LEVELS,
         })
     return {"points": max(0, earned - spent), "earned": earned,
             "class": cls, "level": level, "unlocked": unlocked, "tiers": tiers}
@@ -14238,7 +14707,7 @@ def can_unlock_talent(user_id, talent_key):
         return {"ok": False, "reason": "class"}
     if talent_key in st["unlocked"]:
         return {"ok": False, "reason": "owned"}
-    if st["points"] <= 0:
+    if st["points"] < t["tier"]:
         return {"ok": False, "reason": "points"}
     tier = t["tier"]
     if st["level"] < tier * TALENT_POINT_PER_LEVELS:
@@ -14255,21 +14724,43 @@ def can_unlock_talent(user_id, talent_key):
 @retry_on_lock
 def unlock_talent(user_id, talent_key):
     """Beli 1 node talent dengan 1 poin, lalu hitung ulang buff."""
-    chk = can_unlock_talent(user_id, talent_key)
-    if not chk["ok"]:
-        return {"ok": False, "msg": tr_db(user_id=user_id,
-                                          key="db_talent_cant", reason=chk["reason"])}
-    conn = get_conn()
-    conn.execute("INSERT INTO user_talents(user_id, talent_key) VALUES(?,?)",
-                 (user_id, talent_key))
-    conn.execute("UPDATE users SET talent_points_spent=talent_points_spent+1 WHERE id=?",
-                 (user_id,))
-    conn.commit()
-    conn.close()
+    # Validate and spend under the same SQLite write lock. A separate
+    # connection prevents unrelated pooled work from committing this action.
+    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("BEGIN IMMEDIATE")
+        user = conn.execute("SELECT avatar_class, level, talent_points_spent FROM users WHERE id=?", (user_id,)).fetchone()
+        talent = TALENTS.get(talent_key)
+        keys = {r[0] for r in conn.execute("SELECT talent_key FROM user_talents WHERE user_id=?", (user_id,))}
+        reason = None
+        if not user or not talent or talent['class'] != user['avatar_class']:
+            reason = 'class'
+        elif talent_key in keys:
+            reason = 'owned'
+        elif max(0, (conn.execute("SELECT earned FROM talent_progress WHERE user_id=?", (user_id,)).fetchone() or [0])[0] - (user['talent_points_spent'] or 0)) < talent['tier']:
+            reason = 'points'
+        elif (user['level'] or 1) < talent['tier'] * TALENT_POINT_PER_LEVELS:
+            reason = 'level'
+        elif talent['tier'] > 1 and not any(
+                k in keys for k, value in TALENTS.items()
+                if value['class'] == talent['class'] and value['tier'] == talent['tier'] - 1):
+            reason = 'prereq'
+        if reason:
+            conn.rollback()
+            return {"ok": False, "msg": tr_db(user_id=user_id, key="db_talent_cant", reason=reason)}
+        conn.execute("INSERT INTO user_talents(user_id, talent_key) VALUES(?,?)", (user_id, talent_key))
+        conn.execute("UPDATE users SET talent_points_spent=COALESCE(talent_points_spent,0)+? WHERE id=?", (talent['tier'], user_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
     recalculate_all_buffs(user_id)
     # M09b (Kanal C): unlock dicatat server; server memvalidasi ulang
     # class/level/poin/prasyarat dari katalognya sendiri.
-    _queue_cloud_econ(user_id, "talent_unlock", "unlock", {"talent_key": talent_key})
     t = TALENTS[talent_key]
     u = get_user(user_id)
     name = t["name"][0] if u.get("language", "id") == "id" else t["name"][1]
@@ -14643,15 +15134,15 @@ def update_learning_notebook(notebook_id, user_id, title=None, icon=None, descri
 
 # ── Sources ──
 def add_learning_source(notebook_id, user_id, type_, title, path, content,
-                         file_name="", mime_type="", file_size=0, file_path=""):
+                         file_name="", mime_type="", file_size=0, file_path="", rich_html="", rich_attachments="[]"):
     conn = get_conn()
     # C02: kolom file_* selalu ada (migrasi di init_db); parameter opsional agar
     # pemanggil lama (teks tempel/URL) tetap jalan tanpa perubahan.
     cur = conn.execute("INSERT INTO learning_sources(notebook_id, user_id, type, title, path, content,"
-                       " file_name, mime_type, file_size, file_path, extracted_at)"
-                       " VALUES(?,?,?,?,?,?,?,?,?,?, datetime('now'))",
+                       " file_name, mime_type, file_size, file_path, rich_html, rich_attachments, extracted_at)"
+                       " VALUES(?,?,?,?,?,?,?,?,?,?,?,?, datetime('now'))",
                        (notebook_id, user_id, type_, title, path, content,
-                        file_name or "", mime_type or "", int(file_size or 0), file_path or ""))
+                        file_name or "", mime_type or "", int(file_size or 0), file_path or "", rich_html or "", rich_attachments or "[]"))
     sid = cur.lastrowid
     conn.commit()
     conn.close()
@@ -14671,10 +15162,13 @@ def add_learning_source(notebook_id, user_id, type_, title, path, content,
 
 def get_learning_sources(notebook_id, user_id=None):
     conn = get_conn()
+    # Avoid loading potentially large snapshots for every notebook refresh.
+    select = ("id, notebook_id, user_id, type, title, path, content, created_at, "
+              "file_name, mime_type, file_size, file_path, extracted_at, summary")
     if user_id:
-        rows = conn.execute("SELECT * FROM learning_sources WHERE notebook_id=? AND user_id=? ORDER BY created_at DESC", (notebook_id, user_id)).fetchall()
+        rows = conn.execute("SELECT " + select + " FROM learning_sources WHERE notebook_id=? AND user_id=? ORDER BY created_at DESC", (notebook_id, user_id)).fetchall()
     else:
-        rows = conn.execute("SELECT * FROM learning_sources WHERE notebook_id=? ORDER BY created_at DESC", (notebook_id,)).fetchall()
+        rows = conn.execute("SELECT " + select + " FROM learning_sources WHERE notebook_id=? ORDER BY created_at DESC", (notebook_id,)).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
@@ -15913,17 +16407,25 @@ def mark_cloud_sync_complete(local_user_id):
     conn=get_conn();conn.execute("UPDATE cloud_user_links SET last_sync_at=datetime('now'),status='linked' WHERE local_user_id=?",(local_user_id,));conn.commit();conn.close()
 
 
-def enqueue_sync(local_user_id,entity_type,entity_local_id,operation,payload=None):
-    payload_text=json.dumps(payload or {},ensure_ascii=False)
-    conn=get_conn();existing=conn.execute("""SELECT id FROM sync_queue WHERE local_user_id=? AND entity_type=?
+def _enqueue_sync_conn(conn, local_user_id, entity_type, entity_local_id, operation, payload=None):
+    """Enqueue on the caller's transaction without committing it."""
+    payload_text = json.dumps(payload or {}, ensure_ascii=False)
+    entity_id = str(entity_local_id) if entity_local_id is not None else None
+    existing = conn.execute("""SELECT id FROM sync_queue WHERE local_user_id=? AND entity_type=?
         AND COALESCE(entity_local_id,'')=COALESCE(?,'') AND operation=? AND status IN ('pending','retry')
-        ORDER BY id DESC LIMIT 1""",(local_user_id,entity_type,str(entity_local_id) if entity_local_id is not None else None,operation)).fetchone()
+        ORDER BY id DESC LIMIT 1""", (local_user_id, entity_type, entity_id, operation)).fetchone()
     if existing:
-        conn.execute("UPDATE sync_queue SET payload=?,status='pending',next_retry_at=NULL,last_error=NULL,updated_at=datetime('now') WHERE id=?",(payload_text,existing["id"]));job_id=existing["id"]
-    else:
-        job_id=conn.execute("INSERT INTO sync_queue(local_user_id,entity_type,entity_local_id,operation,payload) VALUES(?,?,?,?,?)",
-            (local_user_id,entity_type,str(entity_local_id) if entity_local_id is not None else None,operation,payload_text)).lastrowid
-    conn.commit();conn.close();return {"ok":True,"job_id":job_id}
+        conn.execute("UPDATE sync_queue SET payload=?,status='pending',next_retry_at=NULL,last_error=NULL,updated_at=datetime('now') WHERE id=?", (payload_text, existing['id']))
+        return existing['id']
+    return conn.execute("INSERT INTO sync_queue(local_user_id,entity_type,entity_local_id,operation,payload) VALUES(?,?,?,?,?)",
+        (local_user_id, entity_type, entity_id, operation, payload_text)).lastrowid
+
+
+def enqueue_sync(local_user_id,entity_type,entity_local_id,operation,payload=None):
+    conn = get_conn()
+    job_id = _enqueue_sync_conn(conn, local_user_id, entity_type, entity_local_id, operation, payload)
+    conn.commit(); conn.close()
+    return {"ok": True, "job_id": job_id}
 
 
 # Urutan drain: induk harus diproses sebelum anak, kalau tidak job anak gagal
@@ -15958,8 +16460,21 @@ def _drain_order_sql():
 
 def get_pending_sync_jobs(local_user_id,limit=25):
     conn=get_conn();rows=conn.execute(f"""SELECT * FROM sync_queue WHERE local_user_id=?
-        AND status IN ('pending','retry') AND (next_retry_at IS NULL OR next_retry_at<=datetime('now'))
+        AND status IN ('pending','retry') AND entity_type <> 'talent_unlock'
+        AND (next_retry_at IS NULL OR next_retry_at<=datetime('now'))
         ORDER BY {_drain_order_sql()},created_at,id LIMIT ?""",(local_user_id,limit)).fetchall();conn.close();return [dict(r) for r in rows]
+
+
+def get_unsettled_boss_reward_jobs(local_user_id):
+    """Return all unacknowledged local boss claims without changing their keys."""
+    conn = get_conn()
+    try:
+        rows = conn.execute("""SELECT * FROM sync_queue WHERE local_user_id=?
+            AND entity_type='boss_reward' AND operation='claim'
+            AND status IN ('pending','retry','failed') ORDER BY id""", (local_user_id,)).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
 
 
 def mark_sync_job_done(job_id):
@@ -16666,7 +17181,7 @@ def rename_local_cloud_device(local_user_id,name):
 
 def build_cloud_personal_snapshot(local_user_id, allow_admin=False):
     """Build the private tracker_v1 document; BLOB/media and credentials are excluded."""
-    snapshot=export_tracker_data(local_user_id, allow_admin=allow_admin)
+    snapshot=export_tracker_data(local_user_id, allow_admin=allow_admin, include_local_agenda=False)
     # Absolute custom-sound paths are device-local and can reveal Windows folder
     # names. Sync reminder metadata without uploading that unusable path.
     for reminder in snapshot.get("tables",{}).get("reminders",[]):
@@ -17032,6 +17547,7 @@ def record_cloud_personal_conflict(local_user_id, snapshot_row, local_snapshot):
         conflict_status,remote_payload,local_backup_payload,last_pulled_at)
         VALUES(?,'tracker_v1',?,?,?,?,'needs_resolution',?,?,?)
         ON CONFLICT(local_user_id,document_key) DO UPDATE SET
+          last_local_hash=excluded.last_local_hash,
           remote_revision=excluded.remote_revision,remote_hash=excluded.remote_hash,
           remote_updated_at=excluded.remote_updated_at,conflict_status='needs_resolution',
           remote_payload=excluded.remote_payload,local_backup_payload=excluded.local_backup_payload,
@@ -17477,8 +17993,10 @@ def enqueue_productivity_event(user_id,event_type,source_local_id,idempotency_ke
 def upsert_cloud_profile(cloud_user_id,profile):
     existing=get_local_user_id_for_cloud(cloud_user_id)
     if existing:
+        current = get_user(existing)
+        local_account = bool(get_cloud_user_link(existing)) and not current.get("is_cloud_shadow")
         update_user(existing,display_name=profile.get("display_name") or profile.get("username") or "Cloud User",
-                    bio=profile.get("bio") or "",avatar_class=profile.get("avatar_class") or "warrior",
+                    bio=profile.get("bio") or "",avatar_class=current.get("avatar_class") if local_account else profile.get("avatar_class") or "warrior",
                     avatar_color=profile.get("avatar_color") or "#5a8a2e",avatar_emoji=profile.get("avatar_emoji") or "⚔️")
         return existing
     base=(profile.get("username") or f"cloud_{str(cloud_user_id)[:8]}").lower().strip()
@@ -17893,24 +18411,8 @@ def get_cloud_talents_cache(user_id):
 
 
 def apply_cloud_talents(user_id, payload):
-    """M09b: cerminkan talent cloud ke user_talents lokal.
-
-    Server adalah buku catatan unlock (unlock_talent_cloud memvalidasi
-    class/level/poin). Di sini kunci yang belum ada ditambahkan dan
-    talent_points_spent dihitung ulang dari jumlah baris, supaya buff
-    lokal memakai kumpulan talent gabungan kedua device. Idempoten.
-    """
-    keys = (payload or {}).get("talents") or []
-    conn = get_conn()
-    for key in keys:
-        conn.execute("INSERT OR IGNORE INTO user_talents(user_id, talent_key) VALUES(?,?)",
-                     (user_id, key))
-    conn.execute("UPDATE users SET talent_points_spent=(SELECT COUNT(*) FROM user_talents WHERE user_id=?) WHERE id=?",
-                 (user_id, user_id))
-    conn.commit(); conn.close()
-    if keys:
-        recalculate_all_buffs(user_id)
-    return {"ok": True, "applied": len(keys)}
+    """D08 talent state is desktop-local; old cloud snapshots cannot restore it."""
+    return {"ok": False, "code": "talents_local_only", "applied": 0}
 
 
 def apply_cloud_spin_result(user_id, result, payload=None):
@@ -17987,7 +18489,10 @@ def _queue_cloud_econ(user_id, entity, operation, payload):
         return
     payload = dict(payload)
     payload.setdefault("idempotency_key", str(uuid.uuid4()))
-    enqueue_sync(user_id, entity, payload.get("item_key") or payload.get("recipe_key") or payload.get("talent_key") or payload.get("boss_key") or "", operation, payload)
+    # Separate boss victories must not coalesce into one pending queue row.
+    entity_id = (str(payload["reward_id"]) if entity == "boss_reward" and payload.get("reward_id") is not None
+                 else payload.get("item_key") or payload.get("recipe_key") or payload.get("talent_key") or payload.get("boss_key") or "")
+    enqueue_sync(user_id, entity, entity_id, operation, payload)
 
 
 def get_blend_playlist_for_user(user_id):
