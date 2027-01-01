@@ -302,6 +302,7 @@ export const PetsView: React.FC = () => {
                 </p>
               </div>
             )}
+            <p className="text-xs text-amber-200/90">{tr('pets_spin_local_only_hint')}</p>
             {spinErr && <p className="text-xs text-rose-300" role="alert">{spinErr}</p>}
             <button
               onClick={doSpin}

@@ -1,4 +1,5 @@
 import React from 'react';
+import { t } from '../../i18n';
 import { useGame } from '../../context/GameContext';
 import { liveBosses } from '../../data/liveCatalog';
 import { BossTier } from '@craftlife/core';
@@ -159,6 +160,10 @@ export const BossView: React.FC = () => {
                 </span>
                 <span className="text-[11px] font-bold capitalize">{user.avatarClass || 'warrior'}</span>
               </button>
+
+              <p className="text-xs text-slate-300">{t(`d09_skill_${user.avatarClass || 'warrior'}`, '')}</p>
+              <p className="text-xs text-slate-400">{t('d09_duration', '')}</p>
+              <p className="text-xs text-slate-400">{t('d09_local_note', '')}</p>
 
               {/* Passive Tip */}
               <div className="p-2.5 rounded-xl bg-slate-800/60 border border-slate-700/60 text-[11px] text-slate-400 space-y-1">

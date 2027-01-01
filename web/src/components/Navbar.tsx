@@ -81,7 +81,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   // Daftar buff aktif (parity ShopPage._buff_bar): prefer detail terstruktur, fallback string.
   const buffChips: { key: string; label: string }[] =
     activeBuffsDetail.length > 0
-      ? activeBuffsDetail.map((b, i) => ({ key: `buff-${i}`, label: tr(b.key, b) }))
+      ? activeBuffsDetail.map((b, i) => ({ key: `buff-${i}`, label: `${t(b.section === 'detail' ? 'd05_detail_label' : 'd05_total_label', b.section === 'detail' ? 'Detail' : 'Total')}: ${tr(b.key, b)}` }))
       : activeBuffs.map((s, i) => ({ key: `buffs-${i}`, label: s }));
   const hasBuffs = buffChips.length > 0;
 
@@ -194,12 +194,18 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
 
           {/* Buff count (mobile-only; daftar lengkap tampil di strip bawah pada desktop) */}
-          <span
-            className="lg:hidden px-2 py-1 rounded-xl bg-slate-800 text-[10px] font-bold text-slate-300 border border-slate-700/60"
-            title={buffChips.map((b) => b.label).join(' · ') || t('buff_bar_empty', 'No active buffs.')}
-          >
-            ⚡{buffChips.length}
-          </span>
+          <details className="lg:hidden relative">
+            <summary className="list-none cursor-pointer px-2 py-1.5 rounded-xl bg-slate-800 text-xs font-bold text-slate-300 border border-slate-700/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-amber-300"
+              aria-label={t('buff_bar_title', 'Active Buffs')}>
+              ⚡{buffChips.length}
+            </summary>
+            <div className="absolute right-0 top-full mt-2 z-50 w-64 max-w-[80vw] max-h-[50vh] overflow-auto rounded-xl border border-slate-700 bg-slate-950 p-3 shadow-xl text-xs text-slate-200">
+              <p className="font-bold mb-2">{t('buff_bar_title', 'Active Buffs')}</p>
+              {hasBuffs && <p className="text-slate-400 mb-2">{t('d05_details_notice', 'Details describe sources or conditional effects; do not add them to totals again.')}</p>}
+              {hasBuffs ? <ul className="space-y-2">{buffChips.map((b) => <li key={b.key} className="break-words">{b.label}</li>)}</ul>
+                : <p>{t('buff_bar_empty', 'No active buffs.')}</p>}
+            </div>
+          </details>
 
           {/* Digital clock + date (parity TimeSync / TopBar chip_time) */}
           <div
@@ -312,12 +318,13 @@ export const Navbar: React.FC<NavbarProps> = ({
       {/* Active Buffs — strip lebar penuh, tersebar rata kanan–kiri
           (parity ShopPage._buff_bar: seluruh buff aktif user). */}
       {hasBuffs && (
-        <div className="hidden lg:flex flex-wrap items-center justify-evenly gap-x-2 gap-y-1.5 pt-2 mt-2 border-t border-slate-800/70">
+        <div role="region" aria-label={t('buff_bar_title', 'Active Buffs')} tabIndex={0}
+          className="hidden lg:flex max-h-32 overflow-y-auto flex-wrap items-center justify-evenly gap-x-2 gap-y-1.5 pt-2 mt-2 border-t border-slate-800/70 focus-visible:outline focus-visible:outline-2 focus-visible:outline-amber-300">
           {buffChips.map((b) => (
             <span
               key={b.key}
               title={b.label}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-semibold bg-slate-800/80 border border-slate-700/60 text-slate-300 whitespace-nowrap ct-chip-buff"
+              className="inline-flex max-w-full items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-semibold bg-slate-800/80 border border-slate-700/60 text-slate-300 break-words ct-chip-buff"
             >
               {b.label}
             </span>

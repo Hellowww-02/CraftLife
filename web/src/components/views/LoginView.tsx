@@ -14,6 +14,21 @@ export const LoginView: React.FC<{ onAuthed: () => void }> = ({ onAuthed }) => {
   // P24: metode reset (parity PyQt reset dialog — security answer atau backup code)
   const [resetMethod, setResetMethod] = useState<'backup' | 'security'>('backup');
   const [secAnswer, setSecAnswer] = useState('');
+  const [newAnswer, setNewAnswer] = useState('');
+  const [question, setQuestion] = useState<{ label: string; username: string; legacy: boolean } | null>(null);
+  const [notice, setNotice] = useState('');
+
+  const loadQuestion = async () => {
+    setError(''); setQuestion(null); setBusy(true);
+    try {
+      const result = await apiPost<any>('/api/auth/security-question', { username });
+      setQuestion({ label: result.questionKey ? t(result.questionKey, result.questionKey) : result.question,
+        username: username.trim().toLowerCase(), legacy: !!result.legacy });
+    } catch (e: any) {
+      setError(e?.message === 'rate_limited' ? t('d01_rate_limited', 'Too many attempts. Wait and try again.') : t('d01_question_unavailable', 'Question unavailable.'));
+    } finally { setBusy(false); }
+  };
+
 
   // Parity _register_tab: combobox class dari db.AVATAR_CLASSES (name + bonus).
   useEffect(() => {
@@ -31,16 +46,24 @@ export const LoginView: React.FC<{ onAuthed: () => void }> = ({ onAuthed }) => {
     setError('');
     try {
       if (mode === 'reset') {
+        if (resetMethod === 'security' && (!question || question.username !== username.trim().toLowerCase())) {
+          setError(t('d01_question_unavailable', 'Show your security question first.')); return;
+        }
+        if (resetMethod === 'security' && question?.legacy && !newAnswer.trim()) {
+          setError(t('d01_new_answer_required', 'Enter a new security answer to continue.')); return;
+        }
         // P24: kirim method + code (backup) atau answer (security) sesuai pilihan.
         const res = await apiPost<any>('/api/auth/reset', {
           username, password, method: resetMethod,
-          ...(resetMethod === 'security' ? { answer: secAnswer } : { code: backupCode }),
+          ...(resetMethod === 'security' ? { answer: secAnswer, ...(question?.legacy ? { newAnswer } : {}) } : { code: backupCode }),
         });
         if (!res?.ok) {
           setError(res?.error || 'reset_failed');
           return;
         }
         setMode('login');
+        setNotice(t('d01_reset_success', 'Password changed. Please sign in.'));
+        setSecAnswer(''); setNewAnswer(''); setPassword(''); setQuestion(null);
         setError('');
         return;
       }
@@ -59,7 +82,7 @@ export const LoginView: React.FC<{ onAuthed: () => void }> = ({ onAuthed }) => {
       }
       onAuthed();
     } catch (err: any) {
-      setError(String(err?.message || err));
+      setError(mode === 'reset' ? (err?.message === 'rate_limited' ? t('d01_rate_limited', 'Too many attempts. Wait and try again.') : t('d01_recovery_failed', 'Recovery failed. Check your details or use a backup code.')) : String(err?.message || err));
     } finally {
       setBusy(false);
     }
@@ -83,7 +106,7 @@ export const LoginView: React.FC<{ onAuthed: () => void }> = ({ onAuthed }) => {
           className="ct-input w-full px-3 py-2 rounded-xl text-sm"
           placeholder={t('web_username', 'Username')}
           value={username}
-          onChange={(e) => setUsername(e.target.value)}
+          onChange={(e) => { setUsername(e.target.value); setQuestion(null); }}
           autoComplete="username"
         />
         {mode === 'register' && (
@@ -148,12 +171,22 @@ export const LoginView: React.FC<{ onAuthed: () => void }> = ({ onAuthed }) => {
                 onChange={(e) => setBackupCode(e.target.value)}
               />
             ) : (
-              <input
-                className="ct-input w-full px-3 py-2 rounded-xl text-sm"
-                placeholder={t('reset_password_security_question', 'Jawaban pertanyaan keamanan')}
-                value={secAnswer}
-                onChange={(e) => setSecAnswer(e.target.value)}
-              />
+              <div className="space-y-2">
+                <button type="button" disabled={busy || !username.trim()} onClick={() => void loadQuestion()} className="ct-btn ct-btn-secondary w-full justify-center">
+                  {t('d01_load_question', 'Show question')}
+                </button>
+                {question && <>
+                  <p className="text-sm text-slate-200">{question.label}</p>
+                  <label className="block text-xs text-slate-300" htmlFor="security-answer">{t('reset_password_answer', 'Security answer')}</label>
+                  <input id="security-answer" type="password" autoComplete="off" className="ct-input w-full px-3 py-2 rounded-xl text-sm" value={secAnswer} onChange={(e) => setSecAnswer(e.target.value)} />
+                  {question.legacy && <>
+                    <p className="text-xs text-amber-200">{t('d01_legacy_answer_hint', 'Your old answer is not case-sensitive. Create a new case-sensitive answer.')}</p>
+                    <label className="block text-xs text-slate-300" htmlFor="new-security-answer">{t('d01_new_answer', 'New security answer')}</label>
+                    <input id="new-security-answer" type="password" autoComplete="new-password" className="ct-input w-full px-3 py-2 rounded-xl text-sm" value={newAnswer} onChange={(e) => setNewAnswer(e.target.value)} />
+                    <p className="text-xs text-slate-400">{t('d01_answer_hint', 'Case, characters, and spaces matter. Store your answer safely.')}</p>
+                  </>}
+                </>}
+              </div>
             )}
           </>
         )}
@@ -165,7 +198,8 @@ export const LoginView: React.FC<{ onAuthed: () => void }> = ({ onAuthed }) => {
           onChange={(e) => setPassword(e.target.value)}
           autoComplete="current-password"
         />
-        {error && <div className="text-xs text-rose-400">{error}</div>}
+        {error && <div role="alert" className="text-xs text-rose-400">{error}</div>}
+        {notice && <div role="status" className="text-xs text-emerald-300">{notice}</div>}
         <button
           type="submit"
           disabled={busy}
@@ -175,7 +209,7 @@ export const LoginView: React.FC<{ onAuthed: () => void }> = ({ onAuthed }) => {
             ? t('web_connecting', 'Menghubungkan…')
             : mode === 'login'
               ? t('web_login_btn', 'Masuk')
-              : t('web_register_btn', 'Daftar')}
+              : mode === 'reset' ? t('d01_reset_button', 'Reset password') : t('web_register_btn', 'Daftar')}
         </button>
         {(() => {
           try {

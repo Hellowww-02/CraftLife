@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { PageSignature } from '../ui/SignatureKit';
+import { CalendarAgenda } from './CalendarAgenda';
 import { useEscapeClose } from '../../hooks/useEscapeClose';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { useGame } from '../../context/GameContext';
 import { t } from '../../i18n';
-import { authToken } from '@craftlife/core';
+import { authToken, apiGet } from '@craftlife/core';
 function auth(): Record<string, string> {
   return authToken() ? { Authorization: `Bearer ${authToken()}` } : {};
 }
@@ -29,6 +30,15 @@ export const CalendarView: React.FC = () => {
   const [noteDialog, setNoteDialog] = useState<string | null>(null); // date_str
   useEscapeClose(noteDialog !== null, () => setNoteDialog(null));
   const [draft, setDraft] = useState('');
+  const [agendaDates, setAgendaDates] = useState<Set<string>>(new Set());
+  const [agendaRevision, setAgendaRevision] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    apiGet<{ok: boolean; dates: string[]}>(`/api/calendar/agenda/dates?year=${year}`)
+      .then(data => { if (alive && data.ok) setAgendaDates(new Set(data.dates)); })
+      .catch(() => { if (alive) setAgendaDates(new Set()); });
+    return () => { alive = false; };
+  }, [year, agendaRevision]);
 
   const todayStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 
@@ -123,7 +133,7 @@ export const CalendarView: React.FC = () => {
                 }`}
               >
                 {day}
-                {hasNote && <span className="block text-[9px] leading-none">📝</span>}
+                {(hasNote || agendaDates.has(ds)) && <span className="block text-[9px] leading-none">{hasNote ? '📝' : ''}{agendaDates.has(ds) ? '📌' : ''}</span>}
               </button>
             );
           })}
@@ -168,7 +178,7 @@ export const CalendarView: React.FC = () => {
       {/* ── Dialog catatan (parity _open_note_dialog) ── */}
       {noteDialog && (
         <div className="ct-backdrop fixed inset-0 z-[70] flex items-center justify-center p-4">
-          <div className="ct-dialog p-6 w-full max-w-md space-y-3">
+          <div className="ct-dialog p-6 w-full max-w-md space-y-3 max-h-[90vh] overflow-y-auto">
             <h3 className="text-sm font-black text-slate-100">
               {tr('calendar_note_title', { date: noteDialog })}
             </h3>
@@ -189,6 +199,7 @@ export const CalendarView: React.FC = () => {
                 className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-sm text-slate-100 resize-none"
               />
             </label>
+            <CalendarAgenda key={noteDialog} date={noteDialog} onChange={() => setAgendaRevision(n => n + 1)} />
             <div className="flex justify-between gap-2 pt-1">
               <button type="button" onClick={removeNote}
                 className="px-4 py-2 rounded-xl bg-rose-900/40 hover:bg-rose-900/70 text-rose-300 text-xs font-bold">

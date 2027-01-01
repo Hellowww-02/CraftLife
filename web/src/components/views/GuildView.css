@@ -1,0 +1,56 @@
+/* D10: theme-aware guild composition. Runtime data and actions remain in GuildView. */
+.guild-page { color: var(--ct-text); }
+.guild-page .guild-header,
+.guild-page .guild-skill,
+.guild-page .guild-roster,
+.guild-page .guild-boss,
+.guild-page .guild-onboarding > .ct-panel {
+  background: var(--ct-panel);
+  border: 1px solid var(--ct-border);
+  border-radius: var(--ct-r-lg, 18px);
+}
+.guild-header { padding: clamp(1rem, 2vw, 1.5rem); gap: 1rem; }
+.guild-identity { display: flex; align-items: center; gap: 1rem; min-width: 0; }
+.guild-identity-copy { min-width: 0; }
+.guild-identity-copy h2, .guild-description { overflow-wrap: anywhere; }
+.guild-crest { display: grid; place-items: center; flex: none; width: 4rem; height: 4rem; border: 1px solid var(--ct-border); border-radius: var(--ct-r-md, 14px); background: var(--ct-bg2); font-size: 2rem; }
+.guild-page .guild-identity-copy h2,
+.guild-page .guild-roster h3,
+.guild-page .guild-boss h3,
+.guild-page .guild-onboarding h3 { color: var(--ct-text); }
+.guild-page .guild-identity-copy p:not(:first-child), .guild-page .guild-skill p { color: var(--ct-muted); }
+.guild-stat-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.guild-stat-grid > div { background: var(--ct-panel); border-color: var(--ct-border); min-width: 0; }
+.guild-stat-grid > div > div:first-child { color: var(--ct-muted); overflow-wrap: anywhere; }
+.guild-stat-grid > div:last-child { grid-column: 1 / -1; }
+.guild-skill { padding: 1rem; flex-wrap: wrap; }
+.guild-skill p { min-width: min(100%, 16rem); line-height: 1.5; }
+.guild-overview-grid { display: grid; grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr); gap: 1rem; align-items: start; }
+.guild-roster { padding: 1rem; min-width: 0; }
+.guild-roster > div { grid-template-columns: minmax(0, 1fr); }
+.guild-roster > div > div { background: var(--ct-bg2); border-color: var(--ct-border); }
+.guild-roster > div > div span.text-slate-100 { color: var(--ct-text); }
+.guild-boss { min-width: 0; }
+.guild-onboarding { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; align-items: start; }
+.guild-page :is(button, input, select, textarea):focus-visible { outline: 2px solid var(--ct-light); outline-offset: 3px; }
+.guild-page input { min-width: 0; }
+@media (max-width: 850px) {
+  .guild-overview-grid { grid-template-columns: minmax(0, 1fr); }
+  .guild-roster > div { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .guild-onboarding, .guild-roster > div { grid-template-columns: minmax(0, 1fr); }
+  .guild-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .guild-crest { width: 3rem; height: 3rem; font-size: 1.5rem; }
+}
+.guild-page :is(.guild-boss > p, .guild-roster .text-slate-500, .guild-onboarding .text-slate-500) { color: var(--ct-muted); }
+.guild-page :is(.guild-roster, .guild-boss, .guild-onboarding, .ct-dialog) { overflow-wrap: anywhere; }
+.guild-page :is([role="dialog"]) { max-height: min(90vh, 54rem); overflow-y: auto; }
+.guild-page :is([role="dialog"]) :is(button, input, select, textarea):focus-visible { outline: 2px solid var(--ct-light); outline-offset: 3px; }
+.guild-catalog-error { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; color: var(--ct-text); }
+@media (prefers-reduced-motion: reduce) {
+  .guild-page *, .guild-page *::before, .guild-page *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; transition-duration: .001ms !important; }
+}
+/* Numerical information must remain readable on both light and dark palettes. */
+.guild-page .guild-stat-grid > div > div:nth-child(2),
+.guild-page .guild-identity-copy > p:first-child { color: var(--ct-text); }

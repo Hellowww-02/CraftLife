@@ -273,7 +273,7 @@ export const LearningView: React.FC = () => {
   const [studioTopic, setStudioTopic] = useState('');
   const [selectedGen, setSelectedGen] = useState<any | null>(null);
   const [viewingSource, setViewingSource] = useState<{
-    id: string; title: string; content: string;
+    id: string; title: string; content: string; richHtml: string; attachments: {name: string; data: string}[];
     fileName: string; mimeType: string; fileSize: number; hasFile: boolean;
   } | null>(null);
   useEscapeClose(viewingSource !== null, () => setViewingSource(null));
@@ -457,6 +457,8 @@ export const LearningView: React.FC = () => {
         id: String(src.id || sourceId),
         title: src.title || 'Source',
         content: src.content || '',
+        richHtml: src.rich_html || '',
+        attachments: (() => { try { const a = JSON.parse(src.rich_attachments || '[]'); return Array.isArray(a) ? a : []; } catch { return []; } })(),
         fileName: src.file_name || src.fileName || '',
         mimeType: src.mime_type || src.mimeType || '',
         fileSize: Number(src.file_size ?? src.fileSize) || 0,
@@ -1736,7 +1738,19 @@ export const LearningView: React.FC = () => {
                 <span className="text-[11px] text-slate-500">{tr('learning_nofile', 'Sumber ini tidak punya berkas asli')}</span>
               )}
             </div>
-            <div className="overflow-y-auto pr-1 flex-1"><pre className="whitespace-pre-wrap text-xs leading-relaxed text-slate-300 font-mono bg-slate-950/60 border border-slate-800 rounded-xl p-4">{viewingSource.content}</pre></div>
+            {viewingSource.attachments.length > 0 && <div className="flex flex-wrap gap-2 mb-3" aria-label={tr('d02_attachments', 'Attachments')}>
+              {viewingSource.attachments.map((attachment, index) => <button key={index} className="ct-btn ct-btn-secondary ct-btn-sm" onClick={() => {
+                try {
+                  const bytes = Uint8Array.from(atob(attachment.data), c => c.charCodeAt(0));
+                  const url = URL.createObjectURL(new Blob([bytes], {type: 'application/octet-stream'}));
+                  const link = document.createElement('a'); link.href = url; link.download = attachment.name || 'attachment';
+                  document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+                } catch { showToast('damage', tr('d02_attachment_download_failed', 'Attachment download failed.'), ''); }
+              }}><Download className="w-3 h-3 inline mr-1" />{attachment.name}</button>)}
+            </div>}
+            <div className="overflow-y-auto pr-1 flex-1">{viewingSource.richHtml ? (
+              <iframe title={viewingSource.title} sandbox="allow-popups allow-popups-to-escape-sandbox" className="w-full min-h-[50vh] rounded-xl bg-slate-950 border border-slate-800" srcDoc={`<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><style>body{color:#e2e8f0;background:#020617;font:16px/1.5 sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}table{border-collapse:collapse}td,th{border:1px solid #64748b;padding:4px}</style></head><body>${viewingSource.richHtml}</body></html>`} />
+            ) : <pre className="whitespace-pre-wrap text-xs leading-relaxed text-slate-300 font-mono bg-slate-950/60 border border-slate-800 rounded-xl p-4">{viewingSource.content}</pre>}</div>
             <div className="flex justify-end mt-4 shrink-0"><button onClick={() => setViewingSource(null)} className="px-4 py-2 rounded-xl text-sm font-semibold bg-violet-600 text-white">{tr('btn_close', 'Tutup')}</button></div>
           </div>
         </div>

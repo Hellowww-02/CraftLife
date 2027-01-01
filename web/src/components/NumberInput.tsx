@@ -36,6 +36,7 @@ interface NumberInputProps {
   inputClassName?: string;
   placeholder?: string;
   disabled?: boolean;
+  ariaLabelledBy?: string;
 }
 
 /** Parse input bebas: terima "12", "12.5", "12,5", "-3"; kosong/aneh → null. */
@@ -56,6 +57,7 @@ export const NumberInput: React.FC<NumberInputProps> = ({
   inputClassName,
   placeholder,
   disabled,
+  ariaLabelledBy,
 }) => {
   /** 0 eksternal (default form) tampil kosong; angka lain apa adanya. */
   const toDisplay = (n: number): string => (Number(n) === 0 ? '' : String(n));
@@ -84,6 +86,7 @@ export const NumberInput: React.FC<NumberInputProps> = ({
   return (
     <input
       type="text"
+      aria-labelledby={ariaLabelledBy}
       inputMode="decimal"
       value={text}
       disabled={disabled}

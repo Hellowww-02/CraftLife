@@ -600,7 +600,7 @@ export const SettingsView: React.FC = () => {
 
   let statusText = t('cloud_status_not_configured', 'Supabase belum dikonfigurasi.');
   if (cloud && !cloud.configured) {
-    statusText = t('cloud_off_hint', 'Cloud mati: tidak ada .env di samping aplikasi.');
+    statusText = t('cloud_off_hint', 'Cloud is not configured or is disabled. Local features remain available.');
   } else if (cloud?.configured && linked) {
     const last = cloud.link?.last_sync_at || t('cloud_never', 'belum pernah');
     statusText = t('cloud_status_linked', `Linked: ${cloud.email} · queue ${pending} · last sync ${last}`)

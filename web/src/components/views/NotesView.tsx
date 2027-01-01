@@ -4,6 +4,7 @@ import { useEscapeClose } from '../../hooks/useEscapeClose';
 import { useGame } from '../../context/GameContext';
 import { t } from '../../i18n';
 import { life } from '../../api/life';
+import { studio } from '../../api/studio';
 import { apiUploadFile } from '@craftlife/core';
 import { MATH_PALETTE } from '../../data/mathSymbols';
 import { NoteAttachments, attachmentUrl } from '../notes/NoteAttachments';
@@ -36,7 +37,7 @@ export const NotesView: React.FC<NotesViewProps> = () => {
     notes, noteFolders, notebooks, noteAttachments, applyLive,
     addNote, updateNote, deleteNote, archiveNote, duplicateNoteItem, reorderNotes,
     addNoteFolder, deleteNoteFolder, updateNoteFolder, duplicateNoteFolder,
-    addNotebookSource, lang, showToast,
+    lang, showToast,
   } = useGame();
 
   // ── Selection state (parity: current_folder_id; -1=Semua, 0=Tanpa Folder) ──
@@ -72,6 +73,8 @@ export const NotesView: React.FC<NotesViewProps> = () => {
   useEscapeClose(renameFor !== null, () => setRenameFor(null));
   const [fractionFor, setFractionFor] = useState<{ num: string; den: string } | null>(null);
   const [learnPicker, setLearnPicker] = useState(false);
+  const [sendingToLearning, setSendingToLearning] = useState(false);
+  const sendingToLearningRef = useRef(false);
   const [newFolderName, setNewFolderName] = useState<string | null>(null);
 
   // ── Folder tree data (parity _load_folder_tree + _populate_tree_items) ──
@@ -324,13 +327,28 @@ export const NotesView: React.FC<NotesViewProps> = () => {
   };
 
   // ── Send to learning (parity _send_to_learning) ──
-  const handleSendToLearning = (notebookId: string) => {
+  const handleSendToLearning = async (notebookId: string) => {
     if (!activeNote) { showToast('damage', t('msg_error', 'Error'), t('notes_to_learning_no_note', 'Pilih catatan dulu.')); return; }
+    if (sendingToLearningRef.current) return;
+    sendingToLearningRef.current = true;
+    setSendingToLearning(true);
     const title = editTitle || activeNote.title || 'Note';
     const text = editorPlainText().trim();
-    addNotebookSource(notebookId, title, text, 'text');
-    setLearnPicker(false);
-    showToast('success', t('berhasil_title', 'Berhasil'), t('notes_to_learning_done', 'Dikirim ke Learning!'));
+    try {
+      const response = await studio.addRichNoteSource(notebookId, String(activeNote.id), title, text, contentRef.current?.innerHTML ?? '');
+      const result = response?.result ?? response;
+      if (response?.ok === false || result?.ok !== true) throw new Error(String(result?.msg || 'transfer_failed'));
+      applyLive(response);
+      setLearnPicker(false);
+      showToast('success', t('berhasil_title', 'Berhasil'), t('notes_to_learning_done', 'Dikirim ke Learning!'));
+    } catch (error) {
+      const code = String((error as Error)?.message || '');
+      const known = ['rich_note_too_large', 'rich_note_attachment_too_large', 'rich_note_attachment_unavailable', 'rich_note_image_unavailable', 'rich_note_image_unsupported', 'rich_note_unavailable', 'rich_note_invalid'];
+      showToast('damage', t('msg_error', 'Error'), known.includes(code) ? t(code, t('d02_transfer_failed', 'Transfer failed. Please try again.')) : t('d02_transfer_failed', 'Transfer failed. Please try again.'));
+    } finally {
+      sendingToLearningRef.current = false;
+      setSendingToLearning(false);
+    }
   };
 
   // ── Reorder (drag sederhana via tombol ↑↓ dalam folder yang sama) ──
@@ -775,15 +793,15 @@ export const NotesView: React.FC<NotesViewProps> = () => {
 
       {/* ── Modal: kirim ke Learning (parity dialog pilih notebook) ── */}
       {learnPicker && (
-        <div className="fixed inset-0 bg-slate-950/80 z-50 flex items-center justify-center p-4" onClick={() => setLearnPicker(false)}>
+        <div className="fixed inset-0 bg-slate-950/80 z-50 flex items-center justify-center p-4" onClick={() => { if (!sendingToLearning) setLearnPicker(false); }}>
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 max-w-sm w-full space-y-3" onClick={(e) => e.stopPropagation()}>
             <p className="text-sm font-bold text-slate-200 flex items-center justify-between">
               {t('notes_to_learning_title', 'Kirim ke Learning sebagai source')}
-              <button onClick={() => setLearnPicker(false)} className="text-slate-500 hover:text-slate-300"><X className="w-4 h-4" /></button>
+              <button disabled={sendingToLearning} aria-label={t('dialog_cancel', 'Cancel')} onClick={() => setLearnPicker(false)} className="text-slate-500 hover:text-slate-300"><X className="w-4 h-4" /></button>
             </p>
             <div className="space-y-1.5 max-h-64 overflow-y-auto">
               {notebooks.map((nb) => (
-                <button key={nb.id} onClick={() => handleSendToLearning(nb.id)}
+                <button key={nb.id} disabled={sendingToLearning} onClick={() => void handleSendToLearning(nb.id)}
                   className="w-full text-left px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 hover:border-violet-500 text-sm text-slate-200">
                   {nb.icon || '📚'} {nb.title}
                 </button>

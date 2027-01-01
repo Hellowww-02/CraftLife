@@ -93,6 +93,7 @@ const [tab, setTab] = useState<'items' | 'inventory' | 'enchant'>('items');
       {/* Buff bar */}
       <div className="rounded-lg border border-slate-800 bg-slate-900/70 px-3.5 py-2.5 text-xs text-amber-300">
         {buffText}
+        {activeBuffs.length > 0 && <p className="mt-1 text-slate-400">{tr('d05_details_notice')}</p>}
       </div>
 
       {/* Tabs (parity _tabs items/pets) */}

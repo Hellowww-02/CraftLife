@@ -10,11 +10,11 @@ import { User, Camera, Trash2, Save, RotateCcw } from 'lucide-react';
 /** Daftar class (parity db.AVATAR_CLASSES) sebagai fallback bila katalog gagal dimuat. */
 const CLASS_KEYS = ['warrior', 'mage', 'archer', 'healer', 'rogue'];
 const DEFAULT_CLASSES = [
-  { key: 'warrior', name: 'Warrior', icon: '⚔️', bonus: 'HP+20%, Skill: Shield Bash (10 MP)' },
-  { key: 'mage', name: 'Mage', icon: '🧙', bonus: 'XP+15%, Skill: Arcane Surge (15 MP)' },
-  { key: 'archer', name: 'Archer', icon: '🏹', bonus: 'Gold+10%, Skill: Gold Shot (10 MP)' },
-  { key: 'healer', name: 'Healer', icon: '💊', bonus: 'Skill: Regenerate +30 HP (20 MP)' },
-  { key: 'rogue', name: 'Rogue', icon: '🗡️', bonus: 'Streak bonus, Skill: Shadow Step (15 MP)' },
+  { key: 'warrior', name: 'Warrior', icon: '⚔️', bonus: 'HP+10%, Skill: Shield Bash (10 MP)' },
+  { key: 'mage', name: 'Mage', icon: '🧙', bonus: 'XP+8%, Skill: Arcane Surge (15 MP)' },
+  { key: 'archer', name: 'Archer', icon: '🏹', bonus: 'Gold+6%, Skill: Gold Shot (10 MP)' },
+  { key: 'healer', name: 'Healer', icon: '💊', bonus: 'HP damage -2, Skill: Regenerate +30 HP (20 MP)' },
+  { key: 'rogue', name: 'Rogue', icon: '🗡️', bonus: 'Boss damage +3, Skill: Shadow Step (15 MP)' },
 ];
 const AVATAR_OPTIONS = ['🧙‍♂️', '🧝‍♀️', '⚔️', '🛡️', '🏹', '🥷', '🧙‍♀️', '👑', '🐉', '🐺', '🦊', '🦅'];
 
@@ -161,42 +161,64 @@ const ProfileTitleCard: React.FC<{ lang: string; showToast: (k: any, a: string, 
 };
 
 const TalentPanel: React.FC<{ lang: string; showToast: (k: any, a: string, b: string) => void }> = ({ lang, showToast }) => {
+  const { user: talentUser } = useGame();
   const [state, setState] = useState<any>(null);
-  const load = () => {
-    apiGet<any>('/api/profile/talents').then((r) => setState(r.talents || r.result || r)).catch(() => undefined);
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const text = (key: string, id: string, en: string, vars: Record<string, string | number> = {}) => {
+    let result = t(key, lang === 'id' ? id : en);
+    for (const [name, value] of Object.entries(vars)) result = result.split(`{${name}}`).join(String(value));
+    return result;
   };
-  useEffect(() => { load(); }, []);
+  const load = async () => {
+    setFailed(false);
+    try {
+      const response = await apiGet<any>('/api/profile/talents');
+      setState(response.talents || response.result || response);
+    } catch { setFailed(true); }
+    finally { setLoading(false); }
+  };
+  useEffect(() => { setLoading(true); void load(); }, [lang, talentUser.heroClass]);
+  const unlock = async (node: any) => {
+    if (busy) return;
+    setBusy(node.key);
+    try {
+      const response = await apiPost<any>('/api/profile/talent', { key: node.key });
+      const result = response?.result || response;
+      showToast(result?.ok ? 'success' : 'info', result?.msg || text('d08_unlock_error','Talent tidak dapat dibuka.','Could not unlock talent.'), '');
+      await load();
+    } catch (e: any) { showToast('info', String(e?.message || e), ''); }
+    finally { setBusy(null); }
+  };
   const tiers = state?.tiers || {};
-  return (
-    <div className="rounded-2xl border border-amber-500/30 bg-amber-950/10 p-4 space-y-3">
-      <div className="text-sm font-black text-amber-200">{t('talent_tree', lang === 'id' ? 'Pohon talent' : 'Talent tree')}</div>
-      <p className="text-[11px] text-slate-400">{t('points', lang === 'id' ? 'Poin' : 'Points')}: {state?.points ?? '—'}</p>
-      {[1, 2, 3].map((t) => (
-        <div key={t} className="space-y-1">
-          <div className="text-[10px] uppercase text-slate-500">Tier {t}</div>
-          <div className="grid sm:grid-cols-2 gap-2">
-            {(tiers[t] || []).map((n: any) => (
-              <div key={n.key} className="ct-body-tile p-2 text-xs">
-                <div className="font-bold">{n.icon} {n.name}</div>
-                <div className="text-slate-500">{n.desc}</div>
-                {n.unlocked ? (
-                  <span className="text-emerald-400 text-[10px]">OK</span>
-                ) : (
-                  <button
-                    type="button"
-                    className="ct-btn ct-btn-gold ct-btn-sm mt-1 text-[10px] font-black"
-                    onClick={() => apiPost('/api/profile/talent', { key: n.key }).then(() => { showToast('success', n.key, ''); load(); }).catch((e) => showToast('info', String(e?.message || e), ''))}
-                  >
-                    Unlock
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-      ))}
-    </div>
-  );
+  return <section className="ct-talent-tree" aria-labelledby="talent-tree-title" aria-busy={loading || !!busy}>
+    <header className="ct-talent-header">
+      <div><p className="ct-talent-eyebrow">✦ {state?.class ? t(`class_${state.class}_name`, state.class) : '—'}</p>
+        <h3 id="talent-tree-title" className="text-lg font-black">{text('d08_title','Pohon Talent','Talent Tree')}</h3>
+        <p className="text-sm text-slate-300">{text('d08_subtitle','Pilih jalur kekuatan untuk class aktifmu.','Choose a path of strength for your active class.')}</p></div>
+      <div className="ct-talent-points"><strong>{state?.points ?? '—'}</strong><span>{text('d08_points','Poin tersedia','Available points')}</span></div>
+    </header>
+    <p className="text-xs text-slate-300">{text('d08_cadence','Dapatkan satu poin di setiap kelipatan 5 di atas level tertinggi yang tercatat.','Earn one point at each five-level milestone above your recorded highest level.')}</p>
+    <p className="text-xs text-slate-300">{text('d08_local_only','Talent tersimpan lokal; sinkronisasi antar perangkat akan hadir nanti.','Talents are stored locally; cross-device sync will come later.')}</p>
+    {loading && <p role="status">{text('d08_loading','Memuat talent…','Loading talents…')}</p>}
+    {failed && <div role="alert" className="text-rose-300">{text('d08_load_error','Talent tidak dapat dimuat.','Could not load talents.')} <button type="button" className="underline" onClick={() => void load()}>{text('d08_retry','Coba lagi','Try again')}</button></div>}
+    {state && <div className="ct-talent-graph">{[1,2,3].map(tier => <section key={tier} className="ct-talent-tier" aria-label={text('d08_tier','Tingkat {tier}','Tier {tier}',{tier})}>
+      <div className="ct-talent-tier-head"><strong>{text('d08_tier','Tingkat {tier}','Tier {tier}',{tier})}</strong><span>{text('d08_level_required','Level {level}','Level {level}',{level:tier * 5})}</span></div>
+      <div className="ct-talent-nodes">{(tiers[tier] || []).map((node: any) => {
+        const reason = node.lock_reason;
+        const reasonText = reason === 'level' ? text('d08_need_level','Memerlukan level {level}.','Requires level {level}.',{level:node.tier_req_level})
+          : reason === 'prereq' ? text('d08_prereq','Buka satu talent tingkat {tier} terlebih dahulu.','First unlock one tier {tier} talent.',{tier:tier-1})
+          : reason === 'points' ? text('d08_no_points','Poin belum cukup.','Not enough points.') : '';
+        return <article key={node.key} className={`ct-talent-node ${node.unlocked ? 'ct-talent-node--unlocked' : ''}`}>
+          <div className="flex gap-3 items-start"><span className="ct-talent-icon" aria-hidden="true">{node.icon}</span><div className="min-w-0"><h4 className="font-black break-words">{node.name}</h4><p className="text-sm text-slate-300">{node.desc}</p></div></div>
+          <div className="ct-talent-node-foot"><span className="text-xs text-slate-300">{text('d08_cost','Biaya: {cost} poin','Cost: {cost} point(s)',{cost:node.cost ?? 1})}</span>
+            {node.unlocked ? <strong className="text-xs text-emerald-300">✓ {text('d08_unlocked','Terbuka','Unlocked')}</strong> : <button type="button" disabled={!!busy || !node.can_unlock} onClick={() => void unlock(node)} className="ct-btn ct-btn-gold ct-btn-sm min-h-10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-amber-300">{busy === node.key ? text('d08_unlocking','Membuka…','Unlocking…') : text('d08_unlock','Buka talent','Unlock talent')}</button>}</div>
+          {reasonText && <p className="text-xs text-slate-300">{reasonText}</p>}
+        </article>;
+      })}</div>
+    </section>)}</div>}
+  </section>;
 };
 
 /** Rebirth info + conditions + type-to-confirm (parity ProfilePage._rebirth). */
@@ -360,8 +382,12 @@ export const ProfileView: React.FC<{ onOpenSettings?: () => void }> = ({ onOpenS
   };
 
   const changeClass = (cls: string) => {
+    if (cls === currentClassKey) return;
+    if (!window.confirm(t('d08_class_confirm', lang === 'id'
+      ? 'Ganti class akan menghapus semua talent dan poin yang tersedia. Poin baru hanya didapat pada kelipatan 5 di atas level tertinggi yang tercatat. Lanjutkan?'
+      : 'Changing class removes all talents and available points. New points are earned only at five-level milestones above your recorded highest level. Continue?'))) return;
     setHeroClass(cls);
-    apiPost<any>('/api/profile/class', { class: cls })
+    apiPost<any>('/api/profile/class', { class: cls, confirmTalentForfeit: true })
       .then((r) => {
         const inner = r?.result || {};
         // Backend _ok_payload: ok top-level selalu true; keberhasilan sebenarnya di result.ok
@@ -556,7 +582,8 @@ export const ProfileView: React.FC<{ onOpenSettings?: () => void }> = ({ onOpenS
             <option key={i} value={String(i)}>{t(`security_q${i}`, `Q${i}`)}</option>
           ))}
         </select>
-        <input value={secA} onChange={(e) => setSecA(e.target.value)} placeholder={t('profile_security_answer', 'Jawaban (simpan baik-baik)')} className="ct-input w-full px-3 py-2 rounded-xl text-xs" />
+        <p className="text-xs text-slate-400">{t('d01_answer_hint', 'Case, characters, and spaces matter. Store your answer safely.')}</p>
+        <input type="password" aria-label={t('profile_security_answer', 'Security answer')} value={secA} onChange={(e) => setSecA(e.target.value)} placeholder={t('profile_security_answer', 'Jawaban (simpan baik-baik)')} className="ct-input w-full px-3 py-2 rounded-xl text-xs" />
         <button
           type="button"
           onClick={() => {

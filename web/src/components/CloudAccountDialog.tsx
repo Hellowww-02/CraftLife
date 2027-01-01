@@ -172,6 +172,7 @@ const CloudAccountDialog: React.FC<CloudAccountDialogProps> = ({ open, onClose, 
           {tab === 'account' && (
             <div className="space-y-4">
               <p className="text-xs text-slate-400">{tr('cloud_dialog_account_hint', 'Buat akun cloud baru, atau hubungkan akun lokal ini dengan email yang sudah terdaftar.')}</p>
+              {cloud?.session_persistence === 'unavailable' && <p role="alert" className="text-xs text-amber-300 flex items-center gap-1.5"><AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />{tr('cloud_err_secure_storage_unavailable', 'Secure session storage is unavailable. Sign in may be required after restart.')}</p>}
               {linked ? (
                 <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-4 space-y-3">
                   <p className="text-xs text-emerald-200 flex items-center gap-2">
@@ -193,7 +194,7 @@ const CloudAccountDialog: React.FC<CloudAccountDialogProps> = ({ open, onClose, 
               ) : (
                 <form
                   className="space-y-3"
-                  onSubmit={(e) => { e.preventDefault(); void runCloud(() => cloudLogin(email, password), tr('cloud_account_created', 'Akun terhubung.')); }}
+                  onSubmit={(e) => { e.preventDefault(); void runCloud(() => cloudLogin(email, password), tr('cloud_account_created', 'Akun terhubung.')).then((result) => { if (result?.ok) setPassword(''); }); }}
                 >
                   <label className="block space-y-1">
                     <span className="text-[11px] font-bold text-slate-400">{tr('cloud_email', 'Cloud email')}</span>
@@ -254,14 +255,14 @@ const CloudAccountDialog: React.FC<CloudAccountDialogProps> = ({ open, onClose, 
                   <div className="flex flex-wrap gap-2">
                     <button
                       type="button" disabled={busy}
-                      onClick={() => { if (window.confirm(tr('cloud_conflict_keep_local_confirm', 'Keep local?'))) void runCloud(() => cloudConflict('local'), tr('cloud_conflict_resolved', 'Conflict resolved')); }}
+                      onClick={() => { if (window.confirm(tr('cloud_conflict_keep_local_confirm', 'Keep local?'))) void runCloud(() => cloudConflict('local', cloud?.personal?.remote_revision, cloud?.personal?.last_local_hash), tr('cloud_conflict_resolved', 'Conflict resolved')); }}
                       className="ct-btn ct-btn-gold ct-btn-sm font-black"
                     >
                       {tr('cloud_conflict_keep_local', 'Pertahankan Data Lokal')}
                     </button>
                     <button
                       type="button" disabled={busy}
-                      onClick={() => { if (window.confirm(tr('cloud_conflict_use_remote_confirm', 'Restore cloud?'))) void runCloud(() => cloudConflict('cloud'), tr('cloud_conflict_resolved', 'Conflict resolved')); }}
+                      onClick={() => { if (window.confirm(tr('cloud_conflict_use_remote_confirm', 'Restore cloud?'))) void runCloud(() => cloudConflict('cloud', cloud?.personal?.remote_revision, cloud?.personal?.last_local_hash), tr('cloud_conflict_resolved', 'Conflict resolved')); }}
                       className="ct-btn ct-btn-danger ct-btn-sm font-black"
                     >
                       {tr('cloud_conflict_use_remote', 'Pulihkan Data Cloud')}
