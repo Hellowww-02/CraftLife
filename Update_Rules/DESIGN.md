@@ -1,10 +1,12 @@
 # DESIGN.md — Kontrak Visual CraftLife
 
-**Versi:** 1.7.4 · **Fase:** M06 · **Status:** aktif
+> D08 update: the generated desktop CSS inventory is now 291 classes in 93 groups; the M06 historical measurements below remain as recorded. Theme palettes are unchanged.
+
+**Target desktop:** 2.0.1 · **Baseline pengukuran:** M06 / 1.7.4 · **Status:** kontrak aktif; pengujian penuh kontras belum selesai
 **Sumber mesin:** `packages/craftlife-core/src/design/tokens.json`
 **Generator:** `scripts/export_design_tokens.py` · **Tes:** `tests/test_m06_design_tokens.py` (19)
 
-Dokumen ini adalah satu-satunya kontrak visual untuk **web dan Android**. Kalau
+Dokumen ini adalah kontrak visual bersama untuk **web desktop dan referensi Android**; update 2.0.1 hanya berlaku di desktop. Kalau
 nilai di sini dan di `tokens.json` berbeda, `tokens.json` yang menang — dan
 berarti dokumen ini yang harus diperbarui.
 

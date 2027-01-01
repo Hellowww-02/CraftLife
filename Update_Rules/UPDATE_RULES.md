@@ -7,7 +7,7 @@ released. It supersedes any ad-hoc instruction given earlier in a chat session.
 | | |
 |---|---|
 | **Applies to** | CraftLife (`/home/user/CraftLife`) — desktop (PyQt6 + WebEngine), local API, React UI, SQLite, optional Supabase cloud |
-| **Current version** | `v1.7.4` “Spin & Spectrum” (revisions ship in-release: keep version, new commit, move tag — §5) |
+| **Current target** | Desktop `v2.0.1`; Android remains `v2.0.0`. Publication and tag creation require explicit approval; never move a public tag without authorization. |
 | **Owner** | Project maintainer |
 | **Status of this file** | Living document — update it whenever the process itself changes |
 
@@ -24,7 +24,7 @@ released. It supersedes any ad-hoc instruction given earlier in a chat session.
 5. Copy-paste starter for a new session:
 
 ```text
-Repo: /home/user/CraftLife   (CraftLife v1.7.4, release revisions follow §5)
+Repo: /home/user/CraftLife   (desktop target v2.0.1; release revisions follow §5)
 Read and follow UPDATE_RULES.md for this session.
 Request: <what you want fixed or built>, <acceptance criteria>, <scope limits>.
 Deliverable: complete the work, verify it, then report the Ten-Point Phase Report (§3) and the
@@ -169,9 +169,9 @@ B. CraftLife-Android (Android client) — /home/user/CraftLife-Android/
 
 | Topic | Rule |
 |-------|------|
-| Version scheme | `MAJOR.MINOR.PATCH`. A commit phase that combines several feature areas bumps **MINOR**; a follow-up fix inside the same release keeps the version and adds a new commit |
+| Version scheme | `MAJOR.MINOR.PATCH`. The maintainer explicitly selected desktop patch `2.0.1` for this multi-area update; choose future version changes with maintainer approval |
 | Single commit phase | A multi-area effort (e.g. `A01–A14`) is delivered as **one commit** with a descriptive conventional message (`feat(release): …`, `fix(area): …`, `docs(readme): …`) |
-| Tags | Annotated tag `vX.Y.Z` on the release commit. When a follow-up fix belongs to the same release, **move the tag** to the newest commit so `git checkout vX.Y.Z` contains the fix — and say so in the report |
+| Tags | Annotated tag `vX.Y.Z` on the approved release commit. Never move or force-update a public tag without explicit authorization; publish an appropriately versioned follow-up instead |
 | Commit identity | Use explicit `-c user.name="CraftLife Release" -c user.email="release@craftlife.local"` when the repo has no configured identity |
 | Working tree | Every phase ends with a clean tree (`git status --porcelain` empty). Runtime artifacts (`craftlife.db*`, `logs/`, `_update_state.json`, `learning_audio/`) are never committed |
 | Pushing | The workspace repo has no remote; the report states exactly which files the maintainer must upload and how |

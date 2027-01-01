@@ -1,6 +1,6 @@
 {
   "name": "@craftlife/core",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "description": "CraftLife shared contracts: domain types, money formatting, server clock/time, HTTP client contract and the i18n catalogue. Single source of truth for the web/desktop and Android clients (UPDATE_RULES.md P2).",
   "license": "MIT",
