@@ -2183,3 +2183,48 @@ html[data-fx-leds="off"] .ct-amb { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .ct-craft-table--on, .ct-craft-arrow--on, .ct-craft-result--pop { animation: none; }
 }
+
+/* D07: strengthen the forge as the primary workspace without new art assets. */
+.ct-forge-center {
+  min-height: 33rem;
+  isolation: isolate;
+  border-color: color-mix(in srgb, var(--ct-primary) 42%, var(--ct-border));
+  background: radial-gradient(ellipse at 50% 53%, color-mix(in srgb, var(--ct-primary) 22%, transparent), transparent 56%), var(--ct-panel);
+}
+.ct-forge-center::before {
+  content: ''; position: absolute; inset: 0; pointer-events: none; z-index: -1;
+  background: linear-gradient(160deg, color-mix(in srgb, var(--ct-accent) 10%, transparent), transparent 42%);
+}
+.ct-forge-center .ct-forge-stage { width: min(100%, 320px); height: 220px; flex: 0 0 auto; }
+.ct-forge-center .ct-forge-anvil { font-size: 78px; }
+.ct-forge-center .ct-forge-item { font-size: 68px; margin-bottom: -8px; }
+.ct-forge-center .ct-forge-hammer { top: 0; right: 19%; font-size: 48px; }
+.ct-forge-center .ct-forge-sparks { bottom: 62px; gap: 18px; }
+.ct-forge-eyebrow { color: var(--ct-accent); font-size: 0.7rem; font-weight: 800; letter-spacing: .13em; }
+.ct-forge-stars { color: #fcd34d; font-size: 1.35rem; letter-spacing: .14em; line-height: 1.2; }
+.ct-forge-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; text-align: left; }
+.ct-forge-stats > div { background: rgba(15,23,42,.7); border: 1px solid rgba(148,163,184,.22); border-radius: .8rem; padding: .65rem .75rem; }
+.ct-forge-stats span, .ct-forge-stats strong { display: block; }
+.ct-forge-stats span { color: #cbd5e1; font-size: .7rem; }
+.ct-forge-stats strong { color: #f8fafc; font-size: .9rem; font-variant-numeric: tabular-nums; }
+@media (max-width: 480px) { .ct-forge-center { min-height: 29rem; } .ct-forge-center .ct-forge-stage { height: 180px; } }
+
+/* D08: a readable class progression, with text states independent of color. */
+.ct-talent-tree { border: 1px solid var(--ct-border); background: var(--ct-panel); border-radius: var(--ct-r-xl); padding: 1.25rem; display: grid; gap: 1rem; color: var(--ct-text); }
+.ct-talent-header { display: flex; justify-content: space-between; gap: 1rem; align-items: start; }
+.ct-talent-eyebrow { color: var(--ct-accent); font-size: .7rem; font-weight: 900; text-transform: uppercase; letter-spacing: .1em; }
+.ct-talent-points { min-width: 6.5rem; text-align: center; border: 1px solid var(--ct-border); border-radius: var(--ct-r-md); padding: .5rem; background: rgba(15,23,42,.55); }
+.ct-talent-points strong, .ct-talent-points span { display: block; }
+.ct-talent-points strong { color: #fcd34d; font-size: 1.5rem; font-variant-numeric: tabular-nums; }
+.ct-talent-points span { color: #cbd5e1; font-size: .7rem; }
+.ct-talent-graph { display: grid; gap: 1.5rem; }
+.ct-talent-tier { position: relative; }
+.ct-talent-tier:not(:last-child)::after { content: ''; position: absolute; height: 1.5rem; width: 2px; background: var(--ct-accent); opacity: .55; left: 50%; top: 100%; }
+.ct-talent-tier-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: .5rem; font-size: .8rem; color: var(--ct-text); }
+.ct-talent-tier-head span { color: #cbd5e1; }
+.ct-talent-nodes { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .75rem; }
+.ct-talent-node { background: rgba(15,23,42,.72); border: 1px solid rgba(148,163,184,.32); border-radius: var(--ct-r-lg); padding: .9rem; display: grid; gap: .8rem; }
+.ct-talent-node--unlocked { border-color: #34d399; }
+.ct-talent-icon { display: grid; place-items: center; width: 2.5rem; height: 2.5rem; flex: 0 0 auto; background: rgba(251,191,36,.12); border-radius: var(--ct-r-sm); font-size: 1.3rem; }
+.ct-talent-node-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
+@media (max-width: 480px) { .ct-talent-nodes { grid-template-columns: 1fr; } .ct-talent-header { flex-wrap: wrap; } }
