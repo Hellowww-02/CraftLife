@@ -1,6 +1,6 @@
-# CraftLife Desktop v2.0.1 — release operator runbook
+# CraftLife Desktop v2.0.1 — "Growth & Guild" release operator runbook
 
-**Status:** source prepared as 2.0.1; not published by this workspace. This is a desktop-only release. Android remains v2.0.0; do not change or deploy Android or Supabase as part of this release. The previous v2.0.0 multi-platform procedure is preserved at `Update_Roadmap/OPERATOR_RELEASE_v2.0.0_ARCHIVE.md` for historical reference, not as current instructions.
+**Status:** source prepared as 2.0.1; not published by this workspace. This is a desktop-only release. Android remains v2.0.0; do not change or deploy Android or Supabase as part of this release. The previous v2.0.0 multi-platform procedure is preserved at `Rules/OPERATOR_RELEASE_v2.0.0_ARCHIVE.md` for historical reference, not as current instructions.
 
 ## 1. Version anchors and preconditions
 
@@ -43,4 +43,4 @@ No checksum or package is asserted here; record the actual result after building
 
 ## 4. Publish only with authorization
 
-After verification and explicit approval, use tag `v2.0.1` on the reviewed desktop release commit, the body from `Update_Roadmap/RELEASE_NOTES_v2.0.1.md`, the actual ZIP and its SHA-256. Do not force-move an existing tag. Confirm the download, checksum, upgrade and rollback strategy on a separate test environment. Do not upload, apply Supabase migrations, or modify Android without separate permission.
+After verification and explicit approval, use title `CraftLife v2.0.1 — "Growth & Guild"` and tag `v2.0.1` on the reviewed desktop release commit, the body from `Update_Roadmap/RELEASE_NOTES_v2.0.1.md`, the actual ZIP and its SHA-256. Do not force-move an existing tag. Confirm the download, checksum, upgrade and rollback strategy on a separate test environment. Do not upload, apply Supabase migrations, or modify Android without separate permission.
